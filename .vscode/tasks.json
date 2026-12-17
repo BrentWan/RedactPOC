@@ -1,0 +1,26 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Prepare RedactIT deployment",
+			"type": "process",
+			"command": "python",
+			"args": [
+				"-B",
+				"${workspaceFolder}\\Redact Function\\build_deployment.py",
+				"--refresh-vscode"
+			],
+			"problemMatcher": []
+		},
+		{
+			"type": "func",
+			"label": "func: host start",
+			"command": "host start",
+			"problemMatcher": "$func-python-watch",
+			"isBackground": true,
+			"options": {
+				"cwd": "${workspaceFolder}/Redact Function"
+			}
+		}
+	]
+}

@@ -1,0 +1,37 @@
+# Default to excluding local data and configuration until individually reviewed.
+/*
+!/.gitignore
+!/README.txt
+!/.vscode/
+!/Redact POC/
+!/Redact Function/
+
+/.vscode/*
+!/.vscode/extensions.json
+!/.vscode/launch.json
+!/.vscode/tasks.json
+
+/Redact POC/*
+!/Redact POC/.gitignore
+!/Redact POC/.env.example
+!/Redact POC/sharepoint-settings.example.json
+!/Redact POC/*.py
+!/Redact POC/requirements*.txt
+
+/Redact Function/*
+!/Redact Function/.funcignore
+!/Redact Function/.gitignore
+!/Redact Function/*.py
+!/Redact Function/host.json
+!/Redact Function/requirements.txt
+
+# Exclude credentials, environment-specific configuration and generated files
+# even when a parent directory is allowlisted.
+**/.env
+**/.env.*
+!**/.env.example
+**/local.settings.json
+**/__pycache__/
+**/*.pyc
+
+.fake

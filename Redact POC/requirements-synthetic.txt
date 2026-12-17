@@ -1,0 +1,7 @@
+aspose-email-foss
+extract-msg
+python-docx
+openpyxl
+Pillow>=10.1
+reportlab
+pypdf

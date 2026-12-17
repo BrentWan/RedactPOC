@@ -1,0 +1,174 @@
+{
+  "auth": {
+    "tenant_id": "af39d455-bfe2-4a3e-9bd5-267e0a12cfaf",
+    "client_id": "7b40531e-459f-46b5-b1f8-d969b35de670",
+    "client_secret_env_var": "REDACT_CLIENT_SECRET"
+  },
+  "site_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage",
+  "dynamic_destinations": true,
+  "label_policy": {
+    "skip_checks": true
+  },
+  "excel": {
+    "ignore_formulas": true,
+    "ignore_external_links": true
+  },
+  "ai": {
+    "responses_endpoint": "https://brent-0239-devprogram-resource.services.ai.azure.com/openai/v1/responses",
+    "deployment": "gpt-4o",
+    "pricing": {
+      "currency": "USD",
+      "deployment": "gpt-4o",
+      "response_model": "gpt-4o",
+      "input_per_million": "3.025",
+      "cached_input_per_million": "1.513",
+      "output_per_million": "12.10",
+      "basis": "Azure retail, UK South, Standard regional, GPT-4o 2024-11-20; checked 2026-12-04"
+    },
+    "api_key_env_var": "AZURE_OPENAI_API_KEY"
+  },
+  "email": {
+    "shared_mailbox": "aienquiries@f6gdcllf0r.onmicrosoft.com",
+    "mail_folder_path": "Inbox/Redact Emails",
+    "max_embedded_depth": 5
+  },
+  "former_residents": {
+    "list_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Lists/Former%20Residents",
+    "column_display_names": {
+      "full_name": "Fullname",
+      "leave_date": "Leave Date",
+      "date_of_birth": "DOB"
+    }
+  },
+  "former_staff": {
+    "list_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Lists/Former%20Staff",
+    "column_display_names": {
+      "full_name": "Full Name",
+      "old_email": "Old Email",
+      "leave_date": "Leave Date"
+    }
+  },
+  "closed_services": {
+    "list_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Lists/Closed%20Services",
+    "column_display_names": {
+      "service": "Service",
+      "date_closed": "Date Closed"
+    }
+  },
+  "existing_residents": {
+    "list_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Lists/Existing%20Residents",
+    "column_display_names": {
+      "full_name": "Fullname"
+    }
+  },
+  "existing_staff": {
+    "list_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Lists/Existing%20Staff",
+    "column_display_names": {
+      "full_name": "Fullname"
+    }
+  },
+  "existing_services": {
+    "list_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Lists/Existing%20Services",
+    "column_display_names": {
+      "service": "Service Name"
+    }
+  },
+  "main_server": {
+    "library_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Main%20Server",
+    "column_display_names": {
+      "name": "Name",
+      "redaction_processed": "Redaction Processed",
+      "redaction_notes": "Redaction Notes",
+      "redaction_date": "Redaction Date"
+    }
+  },
+  "processing": {
+    "library_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Processing",
+    "column_display_names": {
+      "name": "Name",
+      "processing_notes": "Processing Notes",
+      "main_server_id": "Main Server ID",
+      "source_message_id": "Source Message ID",
+      "source_filepath": "Src_Filepath"
+    }
+  },
+  "processed": {
+    "library_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Processed",
+    "column_display_names": {
+      "name": "Name",
+      "processing_notes": "Processing Notes",
+      "main_server_id": "Main Server ID",
+      "source_message_id": "Source Message ID",
+      "source_filepath": "Src_Filepath"
+    }
+  },
+  "to_be_checked": {
+    "library_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/To%20Be%20Checked",
+    "column_display_names": {
+      "name": "Name",
+      "processing_notes": "Processing Notes",
+      "main_server_id": "Main Server ID",
+      "source_message_id": "Source Message ID",
+      "source_filepath": "Src_Filepath"
+    }
+  },
+  "ai_to_review": {
+    "library_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/AI%20To%20Review",
+    "column_display_names": {
+      "name": "Name",
+      "processing_notes": "Processing Notes",
+      "main_server_id": "Main Server ID",
+      "source_message_id": "Source Message ID",
+      "source_filepath": "Src_Filepath"
+    }
+  },
+  "redaction_runs": {
+    "list_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Lists/Redaction%20Runs",
+    "column_display_names": {
+      "run_reference": "Run Reference",
+      "outcome": "Outcome",
+      "processing_notes": "Processing Notes",
+      "filename": "Filename",
+      "message_id": "Message ID",
+      "estimated_cost": "Est Run Cost",
+      "ai_confidence": "AI Confidence",
+      "reconciliation_status": "Reconciliation Status",
+      "formulas_present": "Formulas present"
+    }
+  },
+  "uncertain": {
+    "library_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Uncertain",
+    "column_display_names": {
+      "name": "Name",
+      "processing_notes": "Processing Notes",
+      "main_server_id": "Main Server ID",
+      "source_message_id": "Source Message ID",
+      "source_filepath": "Src_Filepath"
+    }
+  },
+  "redaction_rules": {
+    "list_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Lists/Redaction%20Rules",
+    "column_display_names": {
+      "rule_name": "Rule Name",
+      "description": "Description",
+      "priority": "Priority",
+      "redaction_process_applies": "Redaction Process Applies",
+      "applies_to": "Applies to",
+      "check_type": "Check Type",
+      "check_value_or_source": "Check Value or Source",
+      "matched_action": "Matched Action",
+      "subject_condition": "Subject Condition",
+      "review_condition": "Review Condition",
+      "matched_destination": "Matched Destination",
+      "other_destination": "Other Destination",
+      "active": "Active"
+    }
+  },
+  "redaction_initiation": {
+    "list_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Lists/Redaction%20Initiation",
+    "column_display_names": {
+      "start_test": "Start Test",
+      "reset_redaction_process": "Reset Redaction Process"
+    }
+  }
+}

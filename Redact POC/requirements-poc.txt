@@ -1,0 +1,11 @@
+--extra-index-url=https://pypi.apryse.com
+apryse-sdk==12.3.0
+python-docx
+Pillow>=10,<14
+lxml
+openpyxl
+extract-msg
+pypdf
+reportlab
+azure-identity>=1.15,<2
+azure-storage-blob>=12.19,<13
