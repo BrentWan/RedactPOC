@@ -25,12 +25,14 @@ import io
 import json
 import os
 import re
+import threading
 import urllib.error
 import urllib.request
 
 from pypdf import PdfReader
 
 from extract_content import IncompleteContent, MAX_TEXT
+from http_retry import open_with_429_retry
 from redact_working_copy import _patterns
 from rules_engine import _norm
 from run_poc import (EXISTING_INSTRUCTIONS, FACT_KEYS, PERSON_UNCERTAINTY,
@@ -48,6 +50,7 @@ from run_poc import (EXISTING_INSTRUCTIONS, FACT_KEYS, PERSON_UNCERTAINTY,
 
 
 _APRYSE_SDK = None
+_APRYSE_LOCK = threading.Lock()
 
 
 def is_pdf(name):
@@ -135,7 +138,7 @@ def classify_pdf(settings, rules, lists, data, *, on_usage=None, on_confidence=N
         "api-key": secret, "Content-Type": "application/json",
     })
     try:
-        with urllib.request.urlopen(request, timeout=300) as response:
+        with open_with_429_retry(lambda: urllib.request.urlopen(request, timeout=300)) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
         raise PocError(f"Model request failed: HTTP {error.code}") from error
@@ -315,6 +318,11 @@ def _has_pdf_match(sdk, document, pattern):
 
 def redact_pdf(data, names):
     """Redact and sanitize a searchable PDF while preserving its page layout."""
+    with _APRYSE_LOCK:
+        return _redact_pdf(data, names)
+
+
+def _redact_pdf(data, names):
     if not isinstance(data, bytes) or not data:
         raise IncompleteContent("PDF content is required for redaction")
     if not isinstance(names, (list, tuple)) or not names:

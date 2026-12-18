@@ -1162,6 +1162,85 @@ class EvaluationTests(unittest.TestCase):
         self.assertAlmostEqual(audit_graph.items[audit_id]["EstRunCost"], 0.0036302)
         self.assertFalse(self.audit.is_ai_cost_unknown(audit_id))
 
+    def test_targeted_validation_errors_get_one_costed_retry(self):
+        source = {**SOURCE, "name": "example.txt"}
+        self.graph.source = source
+        self.original["name"] = self.working["name"] = source["name"]
+        facts = {"existing_assessment": EMPTY_EXISTING, "medical": False, "people": [],
+                 "people_complete": True, "subject_status": "other", "primary_subject": None}
+        errors = (
+            ("Model reported both complete and unresolved person matching",
+             "contradictory person-match diagnostics"),
+            ("Model medical uncertainty diagnostic is invalid: unexpected scope medical_status",
+             "unexpected medical-status uncertainty scope"),
+        )
+
+        for error, label in errors:
+            with self.subTest(error=error):
+                audit_graph = AuditGraph()
+                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+                audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
+                calls = []
+
+                def classify(*args, on_usage, on_confidence=None):
+                    calls.append(True)
+                    on_usage(USAGE, MODEL)
+                    if len(calls) == 1:
+                        raise PocError(error)
+                    on_confidence(70)
+                    return facts
+
+                with patch("evaluate_staged_document.classify", side_effect=classify):
+                    result = self.evaluate(source, {**STAGED, "audit_item_id": audit_id})
+
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(result["outcome"], "ready")
+                self.assertIn("one bounded AI validation retry attempted", result["reason"])
+                self.assertIn(label, result["reason"])
+                self.assertAlmostEqual(audit_graph.items[audit_id]["EstRunCost"], 2 * 0.0036302)
+                self.assertIsNone(audit_graph.items[audit_id]["AIConfidence"])
+
+    def test_second_targeted_validation_failure_stays_uncertain(self):
+        source = {**SOURCE, "name": "example.txt"}
+        self.graph.source = source
+        self.original["name"] = self.working["name"] = source["name"]
+        audit_graph = AuditGraph()
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+        audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
+        calls = []
+
+        def classify(*args, on_usage, on_confidence=None):
+            calls.append(True)
+            on_usage(USAGE, MODEL)
+            raise PocError("Model reported both complete and unresolved person matching")
+
+        with patch("evaluate_staged_document.classify", side_effect=classify):
+            result = self.evaluate(source, {**STAGED, "audit_item_id": audit_id})
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["outcome"], "uncertain")
+        self.assertIn("one bounded AI validation retry attempted", result["reason"])
+        self.assertAlmostEqual(audit_graph.items[audit_id]["EstRunCost"], 2 * 0.0036302)
+
+    def test_semantic_person_uncertainty_is_not_retried(self):
+        source = {**SOURCE, "name": "example.txt"}
+        self.graph.source = source
+        self.original["name"] = self.working["name"] = source["name"]
+        calls = []
+
+        def classify(*args, on_usage, on_confidence=None):
+            calls.append(True)
+            on_usage(USAGE, MODEL)
+            raise PocError("Model could not determine all person matches")
+
+        with patch("evaluate_staged_document.classify", side_effect=classify):
+            result = self.evaluate(source)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["outcome"], "uncertain")
+        self.assertNotIn("bounded AI validation retry", result["reason"])
+        self.assertAlmostEqual(self.audit.costs["audit-id"], 0.0036302)
+
     def test_real_model_response_usage_reaches_audit(self):
         source = {**SOURCE, "name": "example.txt"}
         self.graph.source = source

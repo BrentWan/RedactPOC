@@ -1,4 +1,6 @@
 import os
+import threading
+import time
 import unittest
 from contextlib import ExitStack
 from unittest.mock import MagicMock, Mock, patch
@@ -6,6 +8,7 @@ from unittest.mock import MagicMock, Mock, patch
 from batch_runner import BATCH_START_BUDGET_SECONDS, run_batch
 from initiation_control import ControlRequestBlocked
 from reset_poc import WORKING_LIBRARIES, ResetError
+from test_initiation_control import FakeGraph as ControlGraph, SETTINGS as CONTROL_SETTINGS
 from test_run_poc import LISTS, RULES
 
 
@@ -22,7 +25,8 @@ class BatchTests(unittest.TestCase):
         self.lock = MagicMock()
         self.lock.reset_boundary.return_value = None
         self.control = self.patch("InitiationControl").return_value
-        self.control.claim.return_value = {"item_id": "1", "etag": "v2", "action": "test"}
+        self.control.claim.return_value = {"item_id": "1", "etag": "v2", "action": "test",
+                                           "mode": "Sequential"}
         self.patch("resolve_libraries").return_value = ("site", {"main_server": {}})
         self.patch("find_columns").return_value = {}
         self.patch("working_columns").return_value = {}
@@ -60,6 +64,179 @@ class BatchTests(unittest.TestCase):
         self.document.assert_called_once()
         self.email.assert_called_once()
         self.control.finish.assert_called_once_with(self.control.claim.return_value)
+
+    def test_default_mode_processes_documents_before_emails_without_workers(self):
+        order = []
+        self.document.side_effect = lambda *args: order.append("document") or {"status": "success"}
+        self.email.side_effect = lambda *args: order.append("email") or {"status": "success"}
+        with patch("batch_runner.ThreadPoolExecutor") as executor:
+            result = run_batch(self.graph, SETTINGS, self.lock)
+        self.assertEqual(order, ["document", "email"])
+        self.assertEqual(result["status"], "finished")
+        executor.assert_not_called()
+
+    def test_parallel_mode_processes_documents_and_emails_with_a_shared_limit(self):
+        self.control.claim.return_value["mode"] = "Parallel"
+        self.doc_sources.return_value = [{"list_item_id": i, "folders": ("Shared",)} for i in range(1, 4)]
+        self.email_sources.return_value = [{"message_id": f"message-{i}", "folders": ("Shared",)}
+                                           for i in range(1, 4)]
+        barrier = threading.Barrier(4)
+        mutex = threading.Lock()
+        state = {"active": 0, "peak": 0, "started": []}
+
+        def process(kind):
+            with mutex:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+                state["started"].append(kind)
+                first_wave = len(state["started"]) <= 4
+            if first_wave:
+                barrier.wait(timeout=5)
+            time.sleep(0.01)
+            with mutex:
+                state["active"] -= 1
+            return {"status": "success"}
+
+        self.document.side_effect = lambda *args: process("document")
+        self.email.side_effect = lambda *args: process("email")
+        result = run_batch(self.graph, SETTINGS, self.lock)
+        self.assertEqual(result, {"status": "finished",
+                                  "counts": {"document_success": 3, "email_success": 3}})
+        self.assertEqual(state["peak"], 4)
+        self.assertEqual(state["started"][:4].count("document"), 2)
+        self.assertEqual(state["started"][:4].count("email"), 2)
+        self.control.finish.assert_called_once()
+
+    def test_sharepoint_parallel_choice_drives_the_batch(self):
+        from initiation_control import InitiationControl
+
+        graph = ControlGraph(mode="Parallel")
+        control = InitiationControl(graph, CONTROL_SETTINGS)
+        barrier = threading.Barrier(2)
+
+        def process(*args):
+            barrier.wait(timeout=5)
+            return {"status": "success"}
+
+        self.document.side_effect = process
+        self.email.side_effect = process
+        with patch("batch_runner.InitiationControl", return_value=control):
+            result = run_batch(self.graph, SETTINGS, self.lock)
+        self.assertEqual(result["counts"], {"document_success": 1, "email_success": 1})
+        self.assertEqual(graph.value, "No")
+
+    def test_parallel_and_sequential_modes_preserve_item_outcomes(self):
+        self.doc_sources.return_value = [{"list_item_id": i, "folders": ("Shared",)} for i in range(1, 4)]
+        self.email_sources.return_value = [{"message_id": f"message-{i}", "folders": ("Shared",)}
+                                           for i in range(1, 4)]
+        document_outcomes = {1: "stopped", 2: "uncertain", 3: "to_be_checked"}
+        email_outcomes = {"message-1": "success", "message-2": "uncertain",
+                          "message-3": "awaiting_final_verification"}
+        self.document.side_effect = lambda *args: {"status": document_outcomes[args[-2]["list_item_id"]]}
+        self.email.side_effect = lambda *args: {"status": email_outcomes[args[-1]["message_id"]]}
+        sequential = run_batch(self.graph, SETTINGS, self.lock)
+        self.control.claim.return_value["mode"] = "Parallel"
+        parallel = run_batch(self.graph, SETTINGS, self.lock)
+        self.assertEqual(parallel, sequential)
+        self.assertEqual(sum(parallel["counts"].values()), 6)
+
+    def test_parallel_failure_stops_new_items_and_waits_for_active_workers(self):
+        self.control.claim.return_value["mode"] = "Parallel"
+        self.doc_sources.return_value = [{"list_item_id": i, "folders": ("Shared",)} for i in range(1, 6)]
+        self.email_sources.return_value = [{"message_id": f"message-{i}", "folders": ("Shared",)}
+                                           for i in range(1, 5)]
+        barrier = threading.Barrier(4)
+        failure_seen = threading.Event()
+        release = threading.Event()
+        started = []
+        mutex = threading.Lock()
+        errors = []
+
+        def process(kind, identity):
+            with mutex:
+                started.append((kind, identity))
+            barrier.wait(timeout=5)
+            if kind == "document" and identity == 1:
+                failure_seen.set()
+                raise ResetError("simulated HTTP 429")
+            if not release.wait(timeout=5):
+                raise AssertionError("Workers were not released")
+            return {"status": "success"}
+
+        self.document.side_effect = lambda *args: process("document", args[-2]["list_item_id"])
+        self.email.side_effect = lambda *args: process("email", args[-1]["message_id"])
+
+        def run():
+            try:
+                run_batch(self.graph, SETTINGS, self.lock)
+            except Exception as error:
+                errors.append(error)
+
+        runner = threading.Thread(target=run)
+        runner.start()
+        try:
+            self.assertTrue(failure_seen.wait(timeout=5))
+            self.assertTrue(runner.is_alive())
+            self.assertEqual(len(started), 4)
+            self.control.finish.assert_not_called()
+            self.control.defer_test.assert_not_called()
+            self.lock.__exit__.assert_not_called()
+        finally:
+            release.set()
+            runner.join(timeout=10)
+        self.assertFalse(runner.is_alive())
+        self.assertEqual(len(started), 4)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], ResetError)
+        self.assertIn("HTTP 429", str(errors[0]))
+        self.assertIs(self.lock.__exit__.call_args.args[0], ResetError)
+
+    def test_multiple_parallel_failures_are_reported_without_source_content(self):
+        self.control.claim.return_value["mode"] = "Parallel"
+        self.doc_sources.return_value = [{"list_item_id": i, "folders": ("Shared",)} for i in range(1, 5)]
+        self.email_sources.return_value = []
+        barrier = threading.Barrier(4)
+
+        def fail(*args):
+            barrier.wait(timeout=5)
+            raise ResetError("private source content")
+
+        self.document.side_effect = fail
+        with self.assertLogs("batch_runner", level="ERROR") as captured, \
+             self.assertRaises(ResetError):
+            run_batch(self.graph, SETTINGS, self.lock)
+        self.assertEqual(len(captured.output), 3)
+        self.assertTrue(all("additional parallel item failed" in line for line in captured.output))
+        self.assertNotIn("private source content", str(captured.output))
+        self.control.finish.assert_not_called()
+
+    def test_parallel_budget_defers_only_after_inflight_items_finish(self):
+        self.control.claim.return_value["mode"] = "Parallel"
+        self.doc_sources.return_value = [{"list_item_id": i, "folders": ("Shared",)} for i in range(1, 7)]
+        self.email_sources.return_value = []
+        with patch("batch_runner.time.monotonic", side_effect=[0, 1, 1, 1, 1] + [900] * 30):
+            result = run_batch(self.graph, SETTINGS, self.lock)
+        self.assertEqual(result, {"status": "deferred", "counts": {"document_to_be_checked": 4}})
+        self.assertEqual(self.document.call_count, 4)
+        self.control.defer_test.assert_called_once()
+        self.control.finish.assert_not_called()
+
+    def test_parallel_budget_with_no_started_items_stops_without_deferral(self):
+        self.control.claim.return_value["mode"] = "Parallel"
+        with patch("batch_runner.time.monotonic", side_effect=[0, BATCH_START_BUDGET_SECONDS]):
+            with self.assertRaisesRegex(ResetError, "preparation exceeded"):
+                run_batch(self.graph, SETTINGS, self.lock)
+        self.document.assert_not_called()
+        self.email.assert_not_called()
+        self.control.defer_test.assert_not_called()
+        self.control.finish.assert_not_called()
+
+    def test_invalid_claimed_mode_stops_before_processing(self):
+        self.control.claim.return_value["mode"] = "invalid"
+        with self.assertRaisesRegex(ResetError, "claimed processing mode"):
+            run_batch(self.graph, SETTINGS, self.lock)
+        self.document.assert_not_called()
+        self.email.assert_not_called()
 
     def test_long_batch_defers_between_documents_and_resumes_remaining_work(self):
         other = {"list_item_id": 43, "folders": ("Shared",)}

@@ -1,5 +1,7 @@
 import ast
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,6 +19,13 @@ class DeploymentBuildTests(unittest.TestCase):
             self.assertEqual({path.name for path in target.iterdir()}, expected)
             settings = json.loads((target / "sharepoint-settings.json").read_text(encoding="utf-8"))
             self.assertEqual(settings["auth"], {"method": "managed_identity"})
+            self.assertIn("http_retry.py", {path.name for path in target.iterdir()})
+            self.assertEqual(
+                settings["redaction_initiation"]["column_display_names"].get(
+                    "processing_mode", "Processing Mode"),
+                json.loads((Path(__file__).parent.parent / "Redact POC" /
+                            "sharepoint-settings.json").read_text(encoding="utf-8"))
+                ["redaction_initiation"]["column_display_names"].get("processing_mode", "Processing Mode"))
             self.assertNotIn(".env", expected)
             requirements = (target / "requirements.txt").read_text(encoding="utf-8")
             self.assertIn("--extra-index-url=https://pypi.apryse.com", requirements)
@@ -25,6 +34,9 @@ class DeploymentBuildTests(unittest.TestCase):
                           (target / "pdf_document.py").read_text(encoding="utf-8"))
             for path in target.glob("*.py"):
                 ast.parse(path.read_text(encoding="utf-8"), filename=path.name, feature_version=(3, 12))
+            subprocess.run([sys.executable, "-I", "-c",
+                            "import sys; sys.path.insert(0, sys.argv[1]); import batch_runner",
+                            str(target)], check=True)
 
     def test_build_does_not_overwrite_existing_directory(self):
         with tempfile.TemporaryDirectory() as directory:

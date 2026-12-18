@@ -1,5 +1,6 @@
 """Copy a development working item across libraries without deleting the source."""
 import json
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -7,6 +8,9 @@ import urllib.request
 
 from reset_poc import ResetError, quote
 from sharepoint_reader import GRAPH
+
+
+_folder_lock = threading.Lock()
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -90,6 +94,11 @@ def _quick_xor(item):
 
 
 def ensure_folder_path(graph, drive, folders):
+    with _folder_lock:
+        return _ensure_folder_path(graph, drive, folders)
+
+
+def _ensure_folder_path(graph, drive, folders):
     root = graph.request(f"/drives/{quote(drive)}/root?$select=id")
     parent = root.get("id")
     if not isinstance(parent, str) or not parent:

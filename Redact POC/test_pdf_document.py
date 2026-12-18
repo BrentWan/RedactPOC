@@ -3,6 +3,9 @@ import io
 import json
 import os
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType
 import unittest
 from unittest.mock import Mock, patch
@@ -32,6 +35,32 @@ def response(pages, people=(), medical=False, complete=True, subject="other", pr
 
 def extracted_text(pdf_bytes):
     return "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(pdf_bytes)).pages)
+
+
+class ParallelPdfTests(unittest.TestCase):
+    def test_pdf_sdk_redactions_do_not_overlap(self):
+        state = {"active": 0, "peak": 0}
+        mutex = threading.Lock()
+        barrier = threading.Barrier(4)
+
+        def redaction(data, names):
+            with mutex:
+                state["active"] += 1
+                state["peak"] = max(state["peak"], state["active"])
+            time.sleep(0.01)
+            with mutex:
+                state["active"] -= 1
+            return data
+
+        def run(number):
+            barrier.wait(timeout=5)
+            return pdf_document.redact_pdf(bytes([number]), ["example"])
+
+        with patch("pdf_document._redact_pdf", side_effect=redaction), \
+             ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(run, range(1, 5)))
+        self.assertEqual(results, [b"\x01", b"\x02", b"\x03", b"\x04"])
+        self.assertEqual(state["peak"], 1)
 
 
 class ClassifyPdfTests(unittest.TestCase):

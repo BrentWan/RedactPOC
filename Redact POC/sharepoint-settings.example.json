@@ -168,6 +168,7 @@
     "list_url": "https://f6gdcllf0r.sharepoint.com/sites/CentralStorage/Lists/Redaction%20Initiation",
     "column_display_names": {
       "start_test": "Start Test",
+      "processing_mode": "Processing Mode",
       "reset_redaction_process": "Reset Redaction Process"
     }
   }

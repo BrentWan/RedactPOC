@@ -33,10 +33,12 @@ class TriggerGateTests(unittest.TestCase):
         fake.HttpRequest = object
         fake.HttpResponse = object
         fake.TimerRequest = object
+        fake_azure = ModuleType("azure")
+        fake_azure.functions = fake
         spec = importlib.util.spec_from_file_location(
             "redact_function_test", Path(__file__).with_name("function_app.py"))
         cls.module = importlib.util.module_from_spec(spec)
-        with patch.dict(sys.modules, {"azure.functions": fake}):
+        with patch.dict(sys.modules, {"azure": fake_azure, "azure.functions": fake}):
             spec.loader.exec_module(cls.module)
 
     def test_timer_is_monitored_and_not_run_at_startup(self):

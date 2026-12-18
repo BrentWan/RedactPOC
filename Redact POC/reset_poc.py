@@ -6,6 +6,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from http_retry import open_with_429_retry
 from sharepoint_reader import GRAPH, SharePointError, get_token, load_env_file, load_settings
 
 
@@ -50,7 +51,8 @@ class Graph:
             headers["If-Match"] = etag
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=60) as response:
+            opener = lambda: urllib.request.urlopen(req, timeout=60)
+            with (open_with_429_retry(opener) if method == "GET" else opener()) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:
             raise ResetError(f"{method} failed with HTTP {error.code}; no further changes attempted") from error

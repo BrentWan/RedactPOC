@@ -12,6 +12,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from http_retry import open_with_429_retry
+
 GRAPH = "https://graph.microsoft.com/v1.0"
 SETTINGS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sharepoint-settings.json")
 
@@ -23,7 +25,8 @@ class SharePointError(Exception):
 def _request(url, data=None, headers=None):
     req = urllib.request.Request(url, data=data, headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        opener = lambda: urllib.request.urlopen(req, timeout=30)
+        with (open_with_429_retry(opener) if data is None else opener()) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise SharePointError(f"HTTP {exc.code} for {url.split('?')[0]}") from None
