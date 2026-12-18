@@ -1,8 +1,11 @@
 """Run one guarded test batch over the configured document and email sources."""
 import logging
 import os
+import threading
 import time
-from collections import Counter
+from collections import Counter, deque
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
+from itertools import zip_longest
 
 from audit_log import OUTCOMES, AuditLog
 from connected_sources import documents, messages
@@ -27,6 +30,7 @@ from working_inventory import existing_copies, working_columns
 logger = logging.getLogger(__name__)
 
 BATCH_START_BUDGET_SECONDS = 15 * 60
+PARALLEL_WORKERS = 4
 
 
 def _audit_item_number(item):
@@ -125,6 +129,94 @@ def _destinations(graph, settings, lock, site_id, libraries, rules):
     return {key: value for key, value in libraries.items() if key.startswith("library:")}
 
 
+def _run_parallel_items(graph, settings, site_id, libraries, source_columns, columns,
+                        rules, lists, audit, document_sources, email_sources,
+                        existing_documents, started):
+    counts = Counter()
+    jobs = deque()
+    for document, email in zip_longest(document_sources, email_sources):
+        if document is not None:
+            if document["list_item_id"] in existing_documents:
+                counts["existing_document"] += 1
+            else:
+                jobs.append(("document", document))
+        if email is not None:
+            jobs.append(("email", email))
+
+    stop = threading.Event()
+    scheduling_lock = threading.Lock()
+
+    def process(kind, source):
+        with scheduling_lock:
+            if stop.is_set():
+                return None
+        try:
+            copy_api = CopyApi(graph, settings["site_url"])
+            downloader = WorkingDownload(graph, settings["site_url"])
+            uploader = NewFileUpload(graph, settings["site_url"])
+            if kind == "document":
+                audit.ensure_document_clear(source["list_item_id"])
+                result = process_document_chain(
+                    graph, copy_api, downloader, uploader, audit, site_id, libraries,
+                    source_columns, columns, settings, rules, lists, source, existing_documents)
+            else:
+                audit.ensure_email_clear(source["message_id"], allow_previous=True)
+                mime = MailMime(graph, settings)
+                result = process_email(graph, copy_api, downloader, uploader, mime, audit, site_id,
+                                       libraries, columns, settings, rules, lists, source)
+            if not isinstance(result.get("status"), str) or not result["status"]:
+                raise ResetError(f"{kind.capitalize()} processing returned an invalid status")
+            return kind + "_" + result["status"]
+        except BaseException:
+            with scheduling_lock:
+                stop.set()
+            raise
+
+    failure = None
+    processed = 0
+    deadline_reached = False
+    pending = set()
+    with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS, thread_name_prefix="redact-item") as executor:
+        while jobs or pending:
+            while jobs and len(pending) < PARALLEL_WORKERS:
+                with scheduling_lock:
+                    if stop.is_set():
+                        break
+                    if time.monotonic() - started >= BATCH_START_BUDGET_SECONDS:
+                        deadline_reached = True
+                        break
+                    kind, source = jobs.popleft()
+                    pending.add(executor.submit(process, kind, source))
+            if not pending:
+                break
+            completed, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                try:
+                    status = future.result()
+                except CancelledError:
+                    continue
+                except Exception as error:
+                    if failure is None:
+                        failure = error
+                    else:
+                        logger.error("An additional parallel item failed (%s); "
+                                     "reconcile all in-flight items.", type(error).__name__)
+                else:
+                    if status is not None:
+                        counts[status] += 1
+                        processed += 1
+            if stop.is_set():
+                for future in pending:
+                    future.cancel()
+    if failure is not None:
+        raise failure
+    if deadline_reached and jobs:
+        if not processed:
+            raise ResetError("Batch preparation exceeded the processing time budget; investigate")
+        return {"status": "deferred", "counts": dict(counts)}
+    return {"status": "finished", "counts": dict(counts)}
+
+
 def run_batch(graph, settings, lock):
     started = time.monotonic()
     logger.info("RedactIT batch phase: acquire cloud lock")
@@ -144,6 +236,9 @@ def run_batch(graph, settings, lock):
             return {"status": "reset_finished", "counts": counts}
         if claim.get("action") != "test":
             raise ResetError("Unsupported initiation action; no processing started")
+        if not isinstance(claim.get("mode"), str) or claim["mode"] not in {"Sequential", "Parallel"}:
+            raise ResetError("The claimed processing mode is invalid")
+        parallel = claim["mode"] == "Parallel"
 
         logger.info("RedactIT batch phase: validate libraries and columns")
         site_id, libraries = resolve_libraries(graph, settings, registry_checked=True)
@@ -184,6 +279,17 @@ def run_batch(graph, settings, lock):
             pricing_for(settings)
             if not os.environ.get(settings["ai"]["api_key_env_var"]):
                 raise ResetError("The configured AI credential is unavailable; no items were processed")
+        if parallel:
+            logger.info("RedactIT batch phase: process up to four documents or emails")
+            result = _run_parallel_items(
+                graph, settings, site_id, libraries, source_columns, columns, rules, lists,
+                audit, document_sources, email_sources, existing_documents, started)
+            if result["status"] == "deferred":
+                control.defer_test(claim)
+                logger.info("RedactIT batch phase: deferred remaining items to a later invocation")
+            else:
+                control.finish(claim)
+            return result
         copy_api = CopyApi(graph, settings["site_url"])
         downloader = WorkingDownload(graph, settings["site_url"])
         uploader = NewFileUpload(graph, settings["site_url"])

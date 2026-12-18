@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from extract_content import IncompleteContent, extract
+from http_retry import open_with_429_retry
 from redact_working_copy import _patterns
 from rules_engine import _folder_rule_matches, _norm
 from sharepoint_reader import Reader, SharePointError, load_env_file, load_settings
@@ -485,7 +486,8 @@ def _recheck_medical_identity_once(settings, rules, lists, text, facts, *, on_re
         "api-key": secret, "Content-Type": "application/json"})
     on_retry()
     try:
-        with urllib.request.urlopen(request, timeout=300 if pdf_data is not None else 90) as response:
+        with open_with_429_retry(lambda: urllib.request.urlopen(
+                request, timeout=300 if pdf_data is not None else 90)) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
         raise PocError(f"Medical association recheck failed: HTTP {error.code}") from error
@@ -965,7 +967,8 @@ def recheck_reference_people(settings, lists, people, text, candidates, *,
     request = urllib.request.Request(ai["responses_endpoint"], data=json.dumps(payload).encode(),
                                      headers={"api-key": secret, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=300 if images or pdf_data is not None else 90) as response:
+        with open_with_429_retry(lambda: urllib.request.urlopen(
+                request, timeout=300 if images or pdf_data is not None else 90)) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
         raise PocError(f"Model person recheck failed: HTTP {error.code}") from error
@@ -1529,7 +1532,7 @@ def classify(settings, rules, lists, text, *, on_usage=None, on_confidence=None,
         "api-key": secret, "Content-Type": "application/json",
     })
     try:
-        with urllib.request.urlopen(request, timeout=90) as response:
+        with open_with_429_retry(lambda: urllib.request.urlopen(request, timeout=90)) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
         raise PocError(f"Model request failed: HTTP {error.code}") from error

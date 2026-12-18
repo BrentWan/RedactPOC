@@ -10,6 +10,7 @@ from estimate_ai_cost import CostError, estimate_ai_cost, pricing_for
 from extract_content import (FormulaReport, IncompleteContent, MAX_BYTES, excel_ignores_external_links,
                              excel_ignores_formulas,
                              extract_document_for_assessment)
+from http_retry import open_with_429_retry
 from pdf_document import classify_pdf, is_pdf
 from powerpoint_document import sanitize_powerpoint_copy
 from reset_poc import ResetError, quote
@@ -20,6 +21,14 @@ from stage_documents import _check_source
 from word_image_assessment import classify_word_images, extract_word_for_assessment
 from word_cid_image import remove_cid_image_links
 from word_name_context import validate_word_name_context, word_name_candidates
+
+
+RETRYABLE_VALIDATION_ERRORS = {
+    "Model reported both complete and unresolved person matching":
+        "contradictory person-match diagnostics",
+    "Model medical uncertainty diagnostic is invalid: unexpected scope medical_status":
+        "unexpected medical-status uncertainty scope",
+}
 
 
 class WorkingDownload:
@@ -46,7 +55,7 @@ class WorkingDownload:
                 or port not in (None, 443) or parsed.fragment):
             raise ResetError("Refusing an untrusted working copy download URL")
         try:
-            with self.opener.open(url, timeout=60) as response:
+            with open_with_429_retry(lambda: self.opener.open(url, timeout=60)) as response:
                 data = response.read(MAX_BYTES + 1)
         except urllib.error.HTTPError as error:
             error.close()
@@ -100,6 +109,21 @@ def evaluate_staged_document(graph, downloader, audit, site_id, libraries, sourc
     document_images_clear = None
     cid_links_removed = 0
     printer_settings_removed = 0
+    validation_retry_reason = None
+
+    def classify_with_validation_retry(operation):
+        nonlocal validation_retry_reason
+        try:
+            return operation()
+        except PocError as error:
+            retry_reason = RETRYABLE_VALIDATION_ERRORS.get(str(error))
+            if (retry_reason is None or validation_retry_reason is not None
+                    or audit.is_ai_cost_unknown(audit_id)):
+                raise
+            audit.begin_ai_recheck(audit_id)
+            validation_retry_reason = retry_reason
+            return operation()
+
     if working["size"] > MAX_BYTES:
         outcome, names, reason = "uncertain", [], (
             f"File exceeds the POC size limit ({working['size']} bytes; maximum {MAX_BYTES}); "
@@ -128,9 +152,11 @@ def evaluate_staged_document(graph, downloader, audit, site_id, libraries, sourc
                 record_confidence = lambda value: audit.record_ai_confidence(audit_id, value)
                 stage = "AI PDF assessment"
                 facts, transcription = recheck_person_matches(
-                    lambda candidates: classify_pdf(
-                        settings, rules, lists, data, on_usage=record_usage, on_confidence=record_confidence,
-                        **({"recheck_people": candidates} if candidates is not None else {})),
+                    lambda candidates: classify_with_validation_retry(
+                        lambda: classify_pdf(
+                            settings, rules, lists, data, on_usage=record_usage,
+                            on_confidence=record_confidence,
+                            **({"recheck_people": candidates} if candidates is not None else {}))),
                     begin_person_recheck, record_rejected)
                 assessment = facts["existing_assessment"]
                 stage = "AI medical identity recheck"
@@ -183,32 +209,38 @@ def evaluate_staged_document(graph, downloader, audit, site_id, libraries, sourc
                                      if any(signature_context) else {})
                     if context is not None:
                         facts, document_images_clear, assessments = recheck_person_matches(
-                            lambda candidates: classify_word_images(
-                                settings, rules, lists, text, images, on_usage=record_usage, on_confidence=record_confidence,
-                                word_name_context=context, **image_options,
-                                **({"recheck_people": candidates} if candidates is not None else {})),
+                            lambda candidates: classify_with_validation_retry(
+                                lambda: classify_word_images(
+                                    settings, rules, lists, text, images, on_usage=record_usage,
+                                    on_confidence=record_confidence, word_name_context=context,
+                                    **image_options,
+                                    **({"recheck_people": candidates} if candidates is not None else {}))),
                             begin_person_recheck, record_rejected)
                     else:
                         facts, document_images_clear = recheck_person_matches(
-                            lambda candidates: classify_word_images(
-                                settings, rules, lists, text, images, on_usage=record_usage, on_confidence=record_confidence,
-                                **image_options, **formula_options,
-                                **({"recheck_people": candidates} if candidates is not None else {})),
+                            lambda candidates: classify_with_validation_retry(
+                                lambda: classify_word_images(
+                                    settings, rules, lists, text, images, on_usage=record_usage,
+                                    on_confidence=record_confidence,
+                                    **image_options, **formula_options,
+                                    **({"recheck_people": candidates} if candidates is not None else {}))),
                             begin_person_recheck, record_rejected)
                 elif context is not None:
                     facts, assessments = recheck_person_matches(
-                        lambda candidates: classify(
-                            settings, rules, lists, text, on_usage=record_usage, on_confidence=record_confidence,
-                            word_name_context=context,
-                            **formula_options,
-                            **({"recheck_people": candidates} if candidates is not None else {})),
+                        lambda candidates: classify_with_validation_retry(
+                            lambda: classify(
+                                settings, rules, lists, text, on_usage=record_usage,
+                                on_confidence=record_confidence, word_name_context=context,
+                                **formula_options,
+                                **({"recheck_people": candidates} if candidates is not None else {}))),
                         begin_person_recheck, record_rejected)
                 else:
                     facts = recheck_person_matches(
-                        lambda candidates: classify(
-                            settings, rules, lists, text, on_usage=record_usage, on_confidence=record_confidence,
-                            **formula_options,
-                            **({"recheck_people": candidates} if candidates is not None else {})),
+                        lambda candidates: classify_with_validation_retry(
+                            lambda: classify(
+                                settings, rules, lists, text, on_usage=record_usage,
+                                on_confidence=record_confidence, **formula_options,
+                                **({"recheck_people": candidates} if candidates is not None else {}))),
                         begin_person_recheck, record_rejected)
                 assessment = facts["existing_assessment"]
                 stage = "AI medical identity recheck"
@@ -255,6 +287,9 @@ def evaluate_staged_document(graph, downloader, audit, site_id, libraries, sourc
             transcription = None
             if audit.is_ai_cost_unknown(audit_id) and "cost unknown" not in reason:
                 reason += "; estimated AI cost unknown"
+
+    if validation_retry_reason:
+        reason += f"; one bounded AI validation retry attempted: {validation_retry_reason}"
 
     if unverified_formulas:
         if excel_ignores_formulas(settings):

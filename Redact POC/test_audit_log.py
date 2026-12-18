@@ -1,5 +1,7 @@
 import unittest
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
@@ -85,6 +87,21 @@ class FakeGraph:
 
 
 class AuditTests(unittest.TestCase):
+    def test_concurrent_items_receive_distinct_audit_references(self):
+        graph = FakeGraph()
+        audit = AuditLog(graph, SETTINGS)
+        barrier = threading.Barrier(4)
+
+        def create(number):
+            barrier.wait(timeout=5)
+            return audit.start_item(filename=f"item-{number}.txt", source_item_id=number)
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            results = list(executor.map(create, range(1, 5)))
+        self.assertEqual(len({item for item, _ in results}), 4)
+        self.assertEqual(len({reference for _, reference in results}), 4)
+        self.assertEqual(set(audit.pending), {item for item, _ in results})
+
     def test_numeric_readback_noise_does_not_interrupt_audit_completion(self):
         class NoisyReadbackGraph(FakeGraph):
             def request(self, path, method="GET", body=None, etag=None):

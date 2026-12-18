@@ -28,5 +28,22 @@ REDACT_FUNCTION_RESOURCE_GROUP and REDACT_FUNCTION_NAME in .env. These must
 identify the Function app whose storage supplies the processing lock.
 
 The example preserves current POC settings, including disabled label checks.
+The Redaction Initiation list's Processing Mode choice selects Sequential
+(one item at a time) or Parallel (up to four documents or emails together).
+Sequential is the SharePoint column default. The control item must contain a
+valid selection; a missing or invalid value blocks a test run.
+Parallel mode was confirmed in a small live test; this is not a production-scale
+processing guarantee.
+Selected read and AI requests retry explicit HTTP 429 throttling responses up
+to twice. They respect server-requested delays up to 30 seconds; longer delays
+fail rather than being shortened. Writes and ambiguous timeouts are not retried.
+Exhaustion may stop the batch or leave an item uncertain or pending, requiring
+an audit review and reconciliation.
+For document assessments only, contradictory person-completeness diagnostics
+and an unexpected medical-status uncertainty scope receive at most one extra AI
+attempt, and only after the previous request's cost is recorded. Costs include
+both attempts; confidence is unavailable if an attempt is invalid. If the retry
+also fails validation, the item remains Uncertain. Other model ambiguities are
+not retried by this rule.
 Do not run processing, reset or deployment until the target environment,
 permissions and policy have been verified and the operation approved.

@@ -1,7 +1,8 @@
-"""SharePoint audit records for a sequential development processing run."""
+"""SharePoint audit records for a development processing run."""
 import time
 import math
 import re
+import threading
 import urllib.parse
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -32,6 +33,7 @@ class AuditLog:
         self.started_at = self.now().astimezone(LONDON)
         self.prefix = None
         self.sequence = 0
+        self._start_lock = threading.Lock()
         self.pending = {}
         self.ai_requests = set()
         self.unknown_cost = set()
@@ -276,6 +278,11 @@ class AuditLog:
                     raise AuditError(f"Audit item {item['id']} has unknown identity; reconcile before processing")
 
     def start_item(self, *, filename=None, source_item_id=None, message_id=None, retry_email=False):
+        with self._start_lock:
+            return self._start_item(filename=filename, source_item_id=source_item_id,
+                                    message_id=message_id, retry_email=retry_email)
+
+    def _start_item(self, *, filename=None, source_item_id=None, message_id=None, retry_email=False):
         if retry_email and not message_id:
             raise AuditError("Email retry requires a source message ID")
         if message_id:

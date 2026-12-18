@@ -15,6 +15,7 @@ from zipfile import BadZipFile, ZipFile
 from PIL import Image, UnidentifiedImageError
 
 from extract_content import IncompleteContent, MAX_TEXT, WORD_NS, _check_zip, _relationship_text, extract_bytes
+from http_retry import open_with_429_retry
 from redact_working_copy import _patterns
 from rules_engine import _norm
 from word_shapes import (ART, IMAGE_TAGS, REL, VML, validate_word_drawings,
@@ -311,7 +312,7 @@ def classify_word_images(settings, rules, lists, text, images, *, on_usage=None,
     request = urllib.request.Request(ai["responses_endpoint"], data=payload, headers={
         "api-key": secret, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=300) as response:
+        with open_with_429_retry(lambda: urllib.request.urlopen(request, timeout=300)) as response:
             result = json.load(response)
     except urllib.error.HTTPError as error:
         raise PocError(f"Model request failed: HTTP {error.code}") from error

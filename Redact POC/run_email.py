@@ -13,6 +13,7 @@ from copy_working_item import CopyApi, _NoRedirect, _item, copy_item, ensure_fol
 from estimate_ai_cost import CostError, estimate_ai_cost, pricing_for
 from evaluate_staged_document import WorkingDownload
 from extract_content import FormulaReport, IncompleteContent, MAX_BYTES, excel_ignores_formulas, extract_bytes
+from http_retry import open_with_429_retry
 from redact_email import redact_email
 from redact_working_copy import _patterns
 from reset_poc import CATEGORY, PROCESSING_CATEGORY, Graph, ResetError, quote, resolve_libraries
@@ -39,7 +40,7 @@ class MailMime:
         request = urllib.request.Request(f"{self.base}/messages/{quote(message_id)}/$value",
                                          headers=self.headers)
         try:
-            with self.opener.open(request, timeout=60) as response:
+            with open_with_429_retry(lambda: self.opener.open(request, timeout=60)) as response:
                 data = response.read(MAX_BYTES + 1)
         except urllib.error.HTTPError as error:
             error.close()

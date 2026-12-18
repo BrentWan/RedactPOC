@@ -11,7 +11,7 @@ POC = PROJECT.parent / "Redact POC"
 MODULES = (
     "audit_log.py", "batch_runner.py", "cloud_lock.py", "connected_sources.py",
     "copy_working_item.py", "destination_libraries.py", "estimate_ai_cost.py", "evaluate_staged_document.py",
-    "excel_link_assessment.py", "extract_content.py", "initiation_control.py", "pdf_document.py",
+    "excel_link_assessment.py", "extract_content.py", "http_retry.py", "initiation_control.py", "pdf_document.py",
     "powerpoint_document.py", "prepare_redacted_document.py",
     "process_ai_document.py", "queue_ai_document.py", "redact_email.py",
     "redact_working_copy.py", "reset_poc.py", "route_held_document.py",

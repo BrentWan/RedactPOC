@@ -2,6 +2,7 @@ import io
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -89,6 +90,41 @@ class FakeReader:
 
 
 class PocTests(unittest.TestCase):
+    def test_model_retries_rejected_throttle_and_records_successful_usage_once(self):
+        settings = {"ai": {"api_key_env_var": "POC_TEST_KEY", "deployment": "test",
+                           "responses_endpoint": "https://example.invalid"}}
+        facts = model_response_facts({**EMPTY_EXISTING, "medical": False, "people": [],
+                                      "people_complete": True, "subject_status": "other",
+                                      "primary_subject": None})
+        usage = {"input_tokens": 10, "output_tokens": 5}
+        response = io.BytesIO(json.dumps({"status": "completed", "model": "test", "usage": usage,
+                                         "output": [{"content": [{"type": "output_text",
+                                                                   "text": json.dumps(facts)}]}]}).encode())
+        error = urllib.error.HTTPError("https://example.invalid", 429, "throttled", {}, None)
+        recorded = []
+        with patch.dict("os.environ", {"POC_TEST_KEY": "test"}), \
+             patch("http_retry.time.sleep"), patch("http_retry.random.uniform", return_value=0), \
+             patch("urllib.request.urlopen", side_effect=[error, response]) as send:
+            run_poc.classify(settings, [RULES[2]], LISTS, "A routine note.",
+                             on_usage=lambda *args: recorded.append(args))
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(recorded, [(usage, "test")])
+
+    def test_exhausted_model_throttling_reports_error_without_inventing_usage(self):
+        settings = {"ai": {"api_key_env_var": "POC_TEST_KEY", "deployment": "test",
+                           "responses_endpoint": "https://example.invalid"}}
+        errors = [urllib.error.HTTPError("https://example.invalid", 429, "throttled", {}, io.BytesIO())
+                  for _ in range(3)]
+        recorded = []
+        with patch.dict("os.environ", {"POC_TEST_KEY": "test"}), \
+             patch("http_retry.time.sleep"), patch("http_retry.random.uniform", return_value=0), \
+             patch("urllib.request.urlopen", side_effect=errors) as send, \
+             self.assertRaisesRegex(run_poc.PocError, "HTTP 429"):
+            run_poc.classify(settings, [RULES[2]], LISTS, "A routine note.",
+                             on_usage=lambda *args: recorded.append(args))
+        self.assertEqual(send.call_count, 3)
+        self.assertEqual(recorded, [])
+
     def test_person_recheck_retries_non_specific_ambiguity_but_not_unreadable_content(self):
         settings = {"ai": {"api_key_env_var": "POC_TEST_KEY", "deployment": "test",
                            "responses_endpoint": "https://example.invalid"}}

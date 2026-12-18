@@ -43,6 +43,22 @@ class InitiationControl:
             self.fields[action] = matches[0]["name"]
         if self.fields["test"] == self.fields["reset"]:
             raise ResetError("Test and reset controls must be distinct")
+        display = settings["redaction_initiation"]["column_display_names"].get(
+            "processing_mode", "Processing Mode")
+        matches = [column for column in columns
+                   if column.get("displayName") == display and not column.get("readOnly")]
+        if len(matches) != 1:
+            raise ResetError(f"{display} is missing, ambiguous or read-only")
+        choice = matches[0].get("choice")
+        choices = choice.get("choices") if isinstance(choice, dict) else None
+        if (not isinstance(choice, dict) or not isinstance(choices, list)
+                or any(not isinstance(value, str) for value in choices)
+                or set(choices) != {"Sequential", "Parallel"} or choice.get("allowTextEntry")
+                or choice.get("displayAs") == "checkBoxes"):
+            raise ResetError(f"{display} must be a single choice containing Sequential and Parallel")
+        self.mode_field = matches[0]["name"]
+        if self.mode_field in self.fields.values():
+            raise ResetError("Processing mode and action controls must be distinct")
 
     def _read(self, item_id):
         item = self.graph.request(self.base + f"/items/{quote(item_id)}?$expand=fields")
@@ -55,14 +71,14 @@ class InitiationControl:
         if any(not isinstance(value, str) or value not in {"Yes", "No", "In Process"}
                for value in values.values()):
             raise ResetError("The initiation item has an invalid control value")
-        return item["eTag"], values
+        return item["eTag"], values, fields.get(self.mode_field)
 
     def claim(self):
         items = list(self.graph.pages(self.base + "/items?$expand=fields&$top=200"))
         if len(items) != 1 or not isinstance(items[0], dict) or not items[0].get("id"):
             raise ResetError("The initiation list must contain exactly one control item")
         item_id = items[0]["id"]
-        etag, values = self._read(item_id)
+        etag, values, mode = self._read(item_id)
         if "In Process" in values.values():
             return None
         requested = [action for action, value in values.items() if value == "Yes"]
@@ -71,14 +87,20 @@ class InitiationControl:
         if len(requested) != 1:
             raise ControlRequestBlocked("Test and reset cannot both be requested at the same time")
         action = requested[0]
+        if action == "test" and (not isinstance(mode, str) or mode not in {"Sequential", "Parallel"}):
+            raise ControlRequestBlocked("Processing Mode must be set to Sequential or Parallel")
         field = self.fields[action]
         self.graph.request(self.base + f"/items/{quote(item_id)}/fields", method="PATCH",
                            body={field: "In Process"}, etag=etag)
-        claimed_etag, claimed_values = self._read(item_id)
+        claimed_etag, claimed_values, claimed_mode = self._read(item_id)
         if (claimed_values[action] != "In Process"
-                or any(value != "No" for key, value in claimed_values.items() if key != action)):
+                or any(value != "No" for key, value in claimed_values.items() if key != action)
+                or (action == "test" and claimed_mode != mode)):
             raise ResetError("Control claim could not be verified; reconcile the initiation item")
-        return {"item_id": item_id, "etag": claimed_etag, "action": action}
+        claim = {"item_id": item_id, "etag": claimed_etag, "action": action}
+        if action == "test":
+            claim["mode"] = mode
+        return claim
 
     def finish(self, claim):
         self._end_claim(claim, "No")
@@ -93,13 +115,17 @@ class InitiationControl:
         action = claim.get("action")
         if action not in self.fields:
             raise ResetError("The claimed initiation action is invalid")
-        etag, values = self._read(item_id)
+        etag, values, mode = self._read(item_id)
         if (etag != claim["etag"] or values[action] != "In Process"
-                or any(value != "No" for key, value in values.items() if key != action)):
+                or any(value != "No" for key, value in values.items() if key != action)
+                or (action == "test" and (not isinstance(mode, str)
+                                          or mode not in {"Sequential", "Parallel"}
+                                          or mode != claim.get("mode")))):
             raise ResetError("The initiation item changed during the test run; reconcile it")
         self.graph.request(self.base + f"/items/{quote(item_id)}/fields", method="PATCH",
                            body={self.fields[action]: next_value}, etag=etag)
-        _, values = self._read(item_id)
+        _, values, mode = self._read(item_id)
         if (values[action] != next_value
-                or any(value != "No" for key, value in values.items() if key != action)):
+                or any(value != "No" for key, value in values.items() if key != action)
+                or (action == "test" and mode != claim["mode"])):
             raise ResetError("Control completion could not be verified; reconcile the initiation item")
