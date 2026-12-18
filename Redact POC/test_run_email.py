@@ -364,7 +364,7 @@ class EmailCompletionTests(unittest.TestCase):
     def setUp(self):
         self.graph = Mock()
         self.audit_graph = AuditGraph()
-        self.audit = AuditLog(self.audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(self.audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         self.audit_id, self.reference = self.audit.start_item(message_id=SOURCE["message_id"])
         self.libraries = {**LIBRARIES, "processed": {"drive_id": "processed", "list_id": "processed"}}
         self.settings = {**SETTINGS, "label_policy": {"skip_checks": True}}
@@ -428,7 +428,7 @@ class EmailProcessingTests(unittest.TestCase):
     def setUp(self):
         self.graph = Mock()
         self.audit_graph = AuditGraph()
-        self.audit = AuditLog(self.audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(self.audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         self.downloader = Mock()
         self.uploader = Mock()
         self.uploader.upload.return_value = "processing-item"

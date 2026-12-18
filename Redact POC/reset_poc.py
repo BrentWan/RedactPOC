@@ -32,12 +32,17 @@ def quote(value):
     return urllib.parse.quote(str(value), safe="")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class Graph:
     def __init__(self, token):
         self.headers = {"Authorization": f"Bearer {token}",
                         "Prefer": 'IdType="ImmutableId"'}
 
-    def request(self, path, method="GET", body=None, etag=None):
+    def request(self, path, method="GET", body=None, etag=None, *, allow_redirects=True):
         url = path if path.startswith("https://") else GRAPH + path
         parsed = urllib.parse.urlsplit(url)
         if parsed.scheme != "https" or parsed.netloc.lower() != "graph.microsoft.com":
@@ -51,7 +56,11 @@ class Graph:
             headers["If-Match"] = etag
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            opener = lambda: urllib.request.urlopen(req, timeout=60)
+            if allow_redirects:
+                opener = lambda: urllib.request.urlopen(req, timeout=60)
+            else:
+                restricted = urllib.request.build_opener(_NoRedirect())
+                opener = lambda: restricted.open(req, timeout=60)
             with (open_with_429_retry(opener) if method == "GET" else opener()) as response:
                 raw = response.read()
         except urllib.error.HTTPError as error:

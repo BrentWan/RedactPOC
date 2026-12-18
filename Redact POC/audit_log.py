@@ -7,6 +7,7 @@ import urllib.parse
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from enterprise_identity import enterprise_job_id
 from reset_poc import ResetError, normalized_url, quote
 
 
@@ -26,8 +27,25 @@ class AuditError(Exception):
 
 
 class AuditLog:
-    def __init__(self, graph, settings, now=None, sleep=None):
+    def __init__(self, graph, settings, now=None, sleep=None, *, processing_mode=None,
+                 enterprise_run_id=None, enterprise_job_id=None):
         self.graph = graph
+        if processing_mode not in (None, "Sequential", "Parallel", "Manual", "Enterprise"):
+            raise AuditError("Invalid audit processing mode")
+        if processing_mode == "Enterprise":
+            if (not isinstance(enterprise_run_id, str)
+                    or re.fullmatch(r"[0-9a-f]{32}", enterprise_run_id) is None
+                    or not isinstance(enterprise_job_id, str)
+                    or re.fullmatch(r"[0-9a-f]{64}", enterprise_job_id) is None):
+                raise AuditError("Enterprise audit requires valid run and job IDs")
+            self.enterprise_reference = f"E{enterprise_run_id}_{enterprise_job_id}"
+            self.enterprise_job_id = enterprise_job_id
+        else:
+            if enterprise_run_id is not None or enterprise_job_id is not None:
+                raise AuditError("Enterprise identifiers require Enterprise processing mode")
+            self.enterprise_reference = None
+            self.enterprise_job_id = None
+        self.processing_mode = processing_mode
         self.now = now or (lambda: datetime.now(LONDON))
         self.sleep = sleep or time.sleep
         self.started_at = self.now().astimezone(LONDON)
@@ -60,7 +78,9 @@ class AuditLog:
         columns = list(graph.pages(self.base + "/columns"))
         self.columns = {}
         self.limits = {}
-        for key, display in settings["redaction_runs"]["column_display_names"].items():
+        display_names = dict(settings["redaction_runs"]["column_display_names"])
+        display_names.setdefault("processing_mode", "Processing Mode")
+        for key, display in display_names.items():
             found = [col for col in columns if col.get("displayName") == display and not col.get("readOnly")]
             if len(found) != 1:
                 raise AuditError(f"Audit column {display!r} is missing, ambiguous or read-only")
@@ -101,8 +121,11 @@ class AuditLog:
                 raise AuditError("Run Reference must enforce unique values")
         if set(self.columns) != {"run_reference", "outcome", "processing_notes", "filename", "message_id",
                                  "estimated_cost", "reconciliation_status", "formulas_present",
-                                 "ai_confidence"}:
+                                 "ai_confidence", "processing_mode"}:
             raise AuditError("The audit column configuration is incomplete")
+        mode_limit = self.limits.get("processing_mode")
+        if mode_limit is not None and mode_limit < len("Sequential"):
+            raise AuditError("The audit Processing Mode column is too short")
 
     def _values(self, values):
         result = {}
@@ -186,56 +209,57 @@ class AuditLog:
         prefix = "" if source_item_id is None else f"Main Server list item ID: {source_item_id}\n"
         return prefix + "Processing started; final outcome pending.\n" + state
 
+    @staticmethod
+    def _audit_fields(item):
+        if not isinstance(item, dict) or not item.get("id") or not isinstance(item.get("fields"), dict):
+            raise AuditError("An audit entry is incomplete; reconcile before processing")
+        return item["fields"]
+
+    def _document_audit_issue(self, item):
+        fields = self._audit_fields(item)
+        outcome = fields.get(self.columns["outcome"])
+        resolution = fields.get(self.columns["reconciliation_status"])
+        if resolution not in (None, "", STAGING_RECONCILED):
+            return {"kind": "invalid_audit_resolution", "audit_item_id": item["id"]}
+        if outcome not in (None, "") and (not isinstance(outcome, str) or outcome not in OUTCOMES):
+            return {"kind": "invalid_audit_outcome", "audit_item_id": item["id"]}
+        if outcome not in (None, "", "Fail"):
+            return {"kind": "invalid_audit_resolution", "audit_item_id": item["id"]} if resolution else None
+        filename = fields.get(self.columns["filename"])
+        message_id = fields.get(self.columns["message_id"])
+        notes = fields.get(self.columns["processing_notes"])
+        if message_id not in (None, ""):
+            if resolution:
+                return {"kind": "invalid_audit_resolution", "audit_item_id": item["id"]}
+            if (not isinstance(message_id, str) or not message_id.strip()
+                    or filename not in (None, "")
+                    or (isinstance(notes, str) and notes.startswith("Main Server list item ID:"))):
+                return {"kind": "unidentified_unresolved_audit", "audit_item_id": item["id"]}
+            return None
+        match = re.match(r"^Main Server list item ID: ([1-9]\d{0,15})\n", notes) if isinstance(notes, str) else None
+        if (not isinstance(filename, str) or not filename.strip() or match is None
+                or int(match.group(1)) > 2 ** 53):
+            return {"kind": "unidentified_unresolved_audit", "audit_item_id": item["id"]}
+        if resolution:
+            if (outcome == "Fail"
+                    and not isinstance(fields.get(self.columns["estimated_cost"]), bool)
+                    and fields.get(self.columns["estimated_cost"]) == 0
+                    and re.fullmatch(
+                        r"Main Server list item ID: [1-9]\d{0,15}\n"
+                        r"Staging failed: Copy verification failed for destination "
+                        r"[A-Za-z0-9_-]+; reconcile it"
+                        + re.escape(STAGING_RECONCILIATION_NOTE), notes)):
+                return None
+            return {"kind": "invalid_audit_resolution", "audit_item_id": item["id"]}
+        return {"kind": "unresolved_document_audit", "audit_item_id": item["id"],
+                "main_server_id": int(match.group(1)), "status": "failed" if outcome == "Fail" else "pending"}
+
     def unresolved_document_audits(self):
         issues = []
         for item in self.graph.pages(self.base + "/items?$expand=fields&$top=200"):
-            if not isinstance(item, dict) or not item.get("id") or not isinstance(item.get("fields"), dict):
-                raise AuditError("An audit entry is incomplete; reconcile before processing")
-            fields = item["fields"]
-            outcome = fields.get(self.columns["outcome"])
-            resolution = fields.get(self.columns["reconciliation_status"])
-            if resolution not in (None, "", STAGING_RECONCILED):
-                issues.append({"kind": "invalid_audit_resolution", "audit_item_id": item["id"]})
-                continue
-            if outcome not in (None, "") and (not isinstance(outcome, str) or outcome not in OUTCOMES):
-                issues.append({"kind": "invalid_audit_outcome", "audit_item_id": item["id"]})
-                continue
-            if outcome not in (None, "", "Fail"):
-                if resolution:
-                    issues.append({"kind": "invalid_audit_resolution", "audit_item_id": item["id"]})
-                continue
-            filename = fields.get(self.columns["filename"])
-            message_id = fields.get(self.columns["message_id"])
-            notes = fields.get(self.columns["processing_notes"])
-            if message_id not in (None, ""):
-                if resolution:
-                    issues.append({"kind": "invalid_audit_resolution", "audit_item_id": item["id"]})
-                    continue
-                if (not isinstance(message_id, str) or not message_id.strip()
-                        or filename not in (None, "")
-                        or (isinstance(notes, str) and notes.startswith("Main Server list item ID:"))):
-                    issues.append({"kind": "unidentified_unresolved_audit", "audit_item_id": item["id"]})
-                continue
-            match = re.match(r"^Main Server list item ID: ([1-9]\d{0,15})\n", notes) if isinstance(notes, str) else None
-            if (not isinstance(filename, str) or not filename.strip() or match is None
-                    or int(match.group(1)) > 2 ** 53):
-                issues.append({"kind": "unidentified_unresolved_audit", "audit_item_id": item["id"]})
-                continue
-            if resolution:
-                if (outcome == "Fail"
-                        and not isinstance(fields.get(self.columns["estimated_cost"]), bool)
-                        and fields.get(self.columns["estimated_cost"]) == 0
-                        and re.fullmatch(
-                            r"Main Server list item ID: [1-9]\d{0,15}\n"
-                            r"Staging failed: Copy verification failed for destination "
-                            r"[A-Za-z0-9_-]+; reconcile it"
-                            + re.escape(STAGING_RECONCILIATION_NOTE), notes)):
-                    continue
-                issues.append({"kind": "invalid_audit_resolution", "audit_item_id": item["id"]})
-                continue
-            issues.append({"kind": "unresolved_document_audit", "audit_item_id": item["id"],
-                           "main_server_id": int(match.group(1)),
-                           "status": "failed" if outcome == "Fail" else "pending"})
+            issue = self._document_audit_issue(item)
+            if issue is not None:
+                issues.append(issue)
         return issues
 
     def ensure_document_clear(self, source_item_id):
@@ -249,33 +273,44 @@ class AuditLog:
                 raise AuditError(f"Main Server ID {source_item_id} has unresolved audit item {issue['audit_item_id']}; "
                                  "reconcile it before processing")
 
+    def _email_audit_issue(self, item):
+        fields = self._audit_fields(item)
+        outcome = fields.get(self.columns["outcome"])
+        if outcome not in (None, "") and (not isinstance(outcome, str) or outcome not in OUTCOMES):
+            return {"kind": "invalid_audit_outcome", "audit_item_id": item["id"]}
+        if outcome not in (None, "", "Fail"):
+            return None
+        previous = fields.get(self.columns["message_id"])
+        filename = fields.get(self.columns["filename"])
+        notes = fields.get(self.columns["processing_notes"])
+        if previous not in (None, ""):
+            if (not isinstance(previous, str) or not previous.strip() or previous != previous.strip()
+                    or filename not in (None, "")
+                    or (isinstance(notes, str) and notes.startswith("Main Server list item ID:"))):
+                return {"kind": "ambiguous_email_audit", "audit_item_id": item["id"]}
+            return {"kind": "unresolved_email_audit", "audit_item_id": item["id"], "message_id": previous}
+        match = re.match(r"^Main Server list item ID: ([1-9]\d{0,15})\n", notes) if isinstance(notes, str) else None
+        if (not isinstance(filename, str) or not filename.strip() or match is None
+                or int(match.group(1)) > 2 ** 53):
+            return {"kind": "unidentified_unresolved_audit", "audit_item_id": item["id"]}
+        return None
+
     def ensure_email_clear(self, message_id, *, allow_previous=False):
         if not isinstance(message_id, str) or not message_id or message_id != message_id.strip():
             raise AuditError("A valid source message ID is required")
         for item in self.graph.pages(self.base + "/items?$expand=fields&$top=200"):
-            if not isinstance(item, dict) or not item.get("id") or not isinstance(item.get("fields"), dict):
-                raise AuditError("An audit entry is incomplete; reconcile before processing")
-            fields = item["fields"]
-            outcome = fields.get(self.columns["outcome"])
-            if outcome not in (None, "") and (not isinstance(outcome, str) or outcome not in OUTCOMES):
-                raise AuditError(f"Audit item {item['id']} has an invalid outcome; reconcile before processing")
-            if outcome not in (None, "", "Fail"):
+            issue = self._email_audit_issue(item)
+            if issue is None:
                 continue
-            previous = fields.get(self.columns["message_id"])
-            filename = fields.get(self.columns["filename"])
-            notes = fields.get(self.columns["processing_notes"])
-            if previous not in (None, ""):
-                if (not isinstance(previous, str) or not previous.strip() or previous != previous.strip()
-                        or filename not in (None, "")
-                        or (isinstance(notes, str) and notes.startswith("Main Server list item ID:"))):
-                    raise AuditError(f"Audit item {item['id']} has ambiguous identity; reconcile before processing")
-                if previous == message_id and not allow_previous:
-                    raise AuditError(f"The email has unresolved audit item {item['id']}; reconcile before processing")
-            else:
-                match = re.match(r"^Main Server list item ID: ([1-9]\d{0,15})\n", notes) if isinstance(notes, str) else None
-                if (not isinstance(filename, str) or not filename.strip() or match is None
-                        or int(match.group(1)) > 2 ** 53):
-                    raise AuditError(f"Audit item {item['id']} has unknown identity; reconcile before processing")
+            audit_id = issue["audit_item_id"]
+            if issue["kind"] == "invalid_audit_outcome":
+                raise AuditError(f"Audit item {audit_id} has an invalid outcome; reconcile before processing")
+            if issue["kind"] == "ambiguous_email_audit":
+                raise AuditError(f"Audit item {audit_id} has ambiguous identity; reconcile before processing")
+            if issue["kind"] == "unidentified_unresolved_audit":
+                raise AuditError(f"Audit item {audit_id} has unknown identity; reconcile before processing")
+            if issue["message_id"] == message_id and not allow_previous:
+                raise AuditError(f"The email has unresolved audit item {audit_id}; reconcile before processing")
 
     def start_item(self, *, filename=None, source_item_id=None, message_id=None, retry_email=False):
         with self._start_lock:
@@ -283,6 +318,8 @@ class AuditLog:
                                     message_id=message_id, retry_email=retry_email)
 
     def _start_item(self, *, filename=None, source_item_id=None, message_id=None, retry_email=False):
+        if self.processing_mode is None:
+            raise AuditError("Processing mode is required to create an audit item")
         if retry_email and not message_id:
             raise AuditError("Email retry requires a source message ID")
         if message_id:
@@ -291,14 +328,31 @@ class AuditLog:
         else:
             if not filename or not isinstance(source_item_id, int) or isinstance(source_item_id, bool) or source_item_id < 1:
                 raise AuditError("A document needs a filename and a positive Main Server list item ID")
+        if self.enterprise_reference is not None:
+            kind = "email" if message_id else "document"
+            source_id = message_id if message_id else str(source_item_id)
+            if (not isinstance(source_id, str)
+                    or enterprise_job_id(kind, source_id) != self.enterprise_job_id):
+                raise AuditError("Enterprise audit job does not match the source")
         notes = self._pending_notes(source_item_id, NOT_STARTED)
         values = {"filename": filename, "message_id": message_id, "processing_notes": notes,
-                  "estimated_cost": 0.0, "formulas_present": None, "ai_confidence": None}
+                  "estimated_cost": 0.0, "formulas_present": None, "ai_confidence": None,
+                  "processing_mode": self.processing_mode}
         self._values(values)
         if source_item_id is not None:
             self.ensure_document_clear(source_item_id)
         else:
             self.ensure_email_clear(message_id, allow_previous=retry_email)
+        if self.enterprise_reference is not None:
+            try:
+                item_id = self._create(self.enterprise_reference, values)
+            except ResetError as error:
+                if (("HTTP 400" in str(error) or "HTTP 409" in str(error))
+                        and self._reference_exists(self.enterprise_reference)):
+                    raise AuditError("Enterprise audit already exists; reconcile before retrying") from error
+                raise
+            self.pending[item_id] = source_item_id
+            return item_id, self.enterprise_reference
         if self.prefix is None:
             prefix = self.started_at.strftime("%d%m%Y_%H%M")
             while True:
@@ -324,7 +378,9 @@ class AuditLog:
 
     def recover_pending_document(self, *, item_id, reference, filename, source_item_id):
         if (not isinstance(item_id, str) or not item_id
-                or not isinstance(reference, str) or not re.fullmatch(r"\d{8}_\d{4}_[1-9]\d*", reference)
+                or not isinstance(reference, str)
+                or not (re.fullmatch(r"\d{8}_\d{4}_[1-9]\d*", reference)
+                        or re.fullmatch(r"E[0-9a-f]{32}_[0-9a-f]{64}", reference))
                 or not isinstance(filename, str) or not filename
                 or isinstance(source_item_id, bool) or not isinstance(source_item_id, int) or source_item_id < 1):
             raise AuditError("A valid audit ID, run reference, filename and Main Server ID are required")
@@ -335,6 +391,16 @@ class AuditLog:
                                  "processing_notes": self._pending_notes(source_item_id, NOT_STARTED),
                                  "estimated_cost": 0.0, "formulas_present": None,
                                  "ai_confidence": None})
+        mode = fields.get(self.columns["processing_mode"])
+        if mode not in (None, "", "Sequential", "Parallel", "Manual", "Enterprise"):
+            raise AuditError("Audit processing mode cannot be verified; reconcile manually")
+        if mode == "Enterprise":
+            if (not reference.startswith("E")
+                    or reference[34:] != enterprise_job_id("document", str(source_item_id))):
+                raise AuditError("Enterprise audit identity cannot be verified; reconcile manually")
+        elif reference.startswith("E"):
+            raise AuditError("Enterprise audit mode cannot be verified; reconcile manually")
+        expected[self.columns["processing_mode"]] = mode
         cost = fields.get(self.columns["estimated_cost"])
         if (isinstance(cost, bool) or not isinstance(cost, (int, float))
                 or any(fields.get(key) != value for key, value in expected.items())

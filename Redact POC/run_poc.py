@@ -1277,17 +1277,20 @@ def validate_rules(rows, lists):
     return sorted(active, key=lambda rule: (rule["Priority"], rule["Rule Name"]))
 
 
+REFERENCE_LISTS = (
+    ("closed services list", "closed_services", "service"),
+    ("former residents list", "former_residents", "full_name"),
+    ("former staff list", "former_staff", "full_name"),
+    ("existing services list", "existing_services", "service"),
+    ("existing residents list", "existing_residents", "full_name"),
+    ("existing staff list", "existing_staff", "full_name"),
+)
+
+
 def snapshot(reader):
     rules = deepcopy(reader.read_list("redaction_rules"))
     lists = {}
-    for source, key, field in (
-        ("closed services list", "closed_services", "service"),
-        ("former residents list", "former_residents", "full_name"),
-        ("former staff list", "former_staff", "full_name"),
-        ("existing services list", "existing_services", "service"),
-        ("existing residents list", "existing_residents", "full_name"),
-        ("existing staff list", "existing_staff", "full_name"),
-    ):
+    for source, key, field in REFERENCE_LISTS:
         column = reader.settings[key]["column_display_names"][field]
         rows = reader.read_list(key)
         if any(not isinstance(row.get(column), str) or not row[column].strip() for row in rows):
@@ -1297,6 +1300,25 @@ def snapshot(reader):
     value = {"rules": rules, "lists": {key: sorted(items) for key, items in lists.items()}}
     digest = hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return active, lists, digest, value
+
+
+def restore_snapshot(value):
+    if (not isinstance(value, dict) or set(value) != {"rules", "lists"}
+            or not isinstance(value["rules"], list)
+            or any(not isinstance(rule, dict) for rule in value["rules"])
+            or not isinstance(value["lists"], dict)
+            or set(value["lists"]) != {source for source, _, _ in REFERENCE_LISTS}):
+        raise PocError("The frozen rules and reference-list snapshot is invalid")
+    lists = {}
+    for source, _, _ in REFERENCE_LISTS:
+        names = value["lists"][source]
+        if (not isinstance(names, list)
+                or any(not isinstance(name, str) or not name or _norm(name) != name for name in names)
+                or names != sorted(set(names))):
+            raise PocError("The frozen reference-list snapshot is invalid")
+        lists[source] = set(names)
+    rules = validate_rules(deepcopy(value["rules"]), lists)
+    return rules, lists
 
 
 def identification_context(lists):

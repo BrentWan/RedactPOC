@@ -261,7 +261,7 @@ def run_batch(graph, settings, lock):
                 or len({item["message_id"] for item in email_sources}) != len(email_sources)):
             raise ResetError("Source discovery returned duplicate identities")
         logger.info("RedactIT batch phase: validate audit and processing prerequisites")
-        audit = AuditLog(graph, settings)
+        audit = AuditLog(graph, settings, processing_mode=claim["mode"])
         _completed_emails(audit, lock.reset_boundary(audit.base))
         blocker = _document_audit_blocker(audit, document_sources, existing_documents)
         if blocker:

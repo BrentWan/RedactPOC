@@ -9,3 +9,5 @@ pypdf
 reportlab
 azure-identity>=1.15,<2
 azure-storage-blob>=12.19,<13
+azure-storage-queue>=12.9,<13
+azure-data-tables>=12.5,<13

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
 from audit_log import AuditError, AuditLog, STAGING_RECONCILED, STAGING_RECONCILIATION_NOTE
+from enterprise_identity import enterprise_job_id
 from reset_poc import ResetError
 
 
@@ -16,6 +17,7 @@ SETTINGS = {
         "column_display_names": {
             "run_reference": "Run Reference", "outcome": "Outcome",
             "processing_notes": "Processing Notes", "filename": "Filename",
+            "processing_mode": "Processing Mode",
             "message_id": "Message ID", "estimated_cost": "Est Run Cost",
             "reconciliation_status": "Reconciliation Status",
             "formulas_present": "Formulas present",
@@ -42,6 +44,8 @@ class FakeGraph:
                 {"displayName": "Outcome", "name": "Outcome",
                  "choice": {"choices": ["Success", "Fail", "To Be Checked", "Stopped", "Uncertain"]}},
                 {"displayName": "Processing Notes", "name": "ProcessingNotes", "text": {}},
+                {"displayName": "Processing Mode", "name": "ProcessingMode",
+                 "text": {"maxLength": 255}},
                 {"displayName": "Filename", "name": "Filename", "text": {"maxLength": 255}},
                 {"displayName": "Message ID", "name": "MessageID", "text": {"maxLength": 255}},
                 {"displayName": "Est Run Cost", "name": "EstRunCost", "number": {}},
@@ -87,9 +91,159 @@ class FakeGraph:
 
 
 class AuditTests(unittest.TestCase):
-    def test_concurrent_items_receive_distinct_audit_references(self):
+    def test_enterprise_audits_use_stable_distinct_job_references(self):
+        graph = FakeGraph()
+        run_id = "a" * 32
+        job_id = enterprise_job_id("document", "42")
+        audit = AuditLog(graph, SETTINGS, processing_mode="Enterprise",
+                         enterprise_run_id=run_id, enterprise_job_id=job_id)
+        item, reference = audit.start_item(filename="example.txt", source_item_id=42)
+        self.assertEqual(reference, f"E{run_id}_{job_id}")
+        self.assertEqual(graph.items[item]["ProcessingMode"], "Enterprise")
+        audit.finish_item(item, "Uncertain", "Requires review.")
+        email_job = enterprise_job_id("email", "synthetic-message")
+        second = AuditLog(graph, SETTINGS, processing_mode="Enterprise",
+                          enterprise_run_id=run_id, enterprise_job_id=email_job)
+        _, second_reference = second.start_item(message_id="synthetic-message")
+        self.assertEqual(second_reference, f"E{run_id}_{email_job}")
+
+    def test_duplicate_enterprise_reference_fails_without_waiting(self):
+        graph = FakeGraph()
+        kwargs = {"processing_mode": "Enterprise",
+                  "enterprise_run_id": "a" * 32,
+                  "enterprise_job_id": enterprise_job_id("email", "first-message")}
+        first = AuditLog(graph, SETTINGS, **kwargs)
+        first.start_item(message_id="first-message", retry_email=True)
+        waits = []
+        second = AuditLog(graph, SETTINGS, sleep=lambda seconds: waits.append(seconds), **kwargs)
+        with self.assertRaisesRegex(AuditError, "already exists"):
+            second.start_item(message_id="first-message", retry_email=True)
+        self.assertEqual(waits, [])
+        self.assertEqual(len(graph.items), 1)
+
+    def test_enterprise_reference_requires_valid_run_and_job_ids(self):
+        for run_id, job_id in ((None, "b" * 64), ("a" * 32, None), ("bad", "b" * 64)):
+            with self.subTest(run_id=run_id, job_id=job_id):
+                with self.assertRaisesRegex(AuditError, "Enterprise"):
+                    AuditLog(FakeGraph(), SETTINGS, processing_mode="Enterprise",
+                             enterprise_run_id=run_id, enterprise_job_id=job_id)
+
+    def test_enterprise_job_reference_must_match_source_identity(self):
+        graph = FakeGraph()
+        audit = AuditLog(graph, SETTINGS, processing_mode="Enterprise",
+                         enterprise_run_id="a" * 32,
+                         enterprise_job_id=enterprise_job_id("document", "42"))
+        with self.assertRaisesRegex(AuditError, "does not match"):
+            audit.start_item(filename="example.txt", source_item_id=43)
+        self.assertEqual(graph.items, {})
+        with self.assertRaisesRegex(AuditError, "require Enterprise"):
+            AuditLog(graph, SETTINGS, processing_mode="Parallel", enterprise_run_id="a" * 32)
+
+    def test_pre_ai_enterprise_audit_can_be_recovered(self):
+        graph = FakeGraph()
+        original = AuditLog(graph, SETTINGS, processing_mode="Enterprise",
+                            enterprise_run_id="a" * 32,
+                            enterprise_job_id=enterprise_job_id("document", "42"))
+        item, reference = original.start_item(filename="example.txt", source_item_id=42)
+        recovered = AuditLog(graph, SETTINGS)
+        recovered.recover_pending_document(item_id=item, reference=reference,
+                                           filename="example.txt", source_item_id=42)
+        recovered.begin_ai_request(item)
+        self.assertEqual(graph.items[item]["ProcessingMode"], "Enterprise")
+
+    def test_enterprise_recovery_rejects_mismatched_mode_or_job(self):
+        for variant in ("wrong-mode", "wrong-job"):
+            with self.subTest(variant=variant):
+                graph = FakeGraph()
+                original = AuditLog(graph, SETTINGS, processing_mode="Enterprise",
+                                    enterprise_run_id="a" * 32,
+                                    enterprise_job_id=enterprise_job_id("document", "42"))
+                item, reference = original.start_item(filename="example.txt", source_item_id=42)
+                if variant == "wrong-mode":
+                    graph.items[item]["ProcessingMode"] = "Parallel"
+                else:
+                    replacement = f"E{'a' * 32}_{enterprise_job_id('document', '43')}"
+                    graph.items[item]["RunReference"] = replacement
+                    reference = replacement
+                recovered = AuditLog(graph, SETTINGS)
+                with self.assertRaisesRegex(AuditError, "cannot be verified"):
+                    recovered.recover_pending_document(item_id=item, reference=reference,
+                                                       filename="example.txt", source_item_id=42)
+                self.assertEqual(recovered.pending, {})
+
+    def test_processing_mode_is_recorded_for_documents_and_emails(self):
+        for mode in ("Sequential", "Parallel", "Manual"):
+            with self.subTest(mode=mode):
+                graph = FakeGraph()
+                audit = AuditLog(graph, SETTINGS, processing_mode=mode)
+                document, _ = audit.start_item(filename="example.txt", source_item_id=42)
+                email, _ = audit.start_item(message_id="example-message")
+                for item in (document, email):
+                    self.assertEqual(graph.items[item]["ProcessingMode"], mode)
+                    audit.finish_item(item, "Uncertain", "Requires review.")
+                    self.assertEqual(graph.items[item]["ProcessingMode"], mode)
+
+    def test_mode_is_required_to_start_but_not_to_read_existing_audits(self):
         graph = FakeGraph()
         audit = AuditLog(graph, SETTINGS)
+        self.assertEqual(audit.unresolved_document_audits(), [])
+        with self.assertRaisesRegex(AuditError, "Processing mode is required"):
+            audit.start_item(filename="example.txt", source_item_id=42)
+        self.assertEqual(graph.items, {})
+
+    def test_unverified_processing_mode_blocks_audit_creation(self):
+        class WrongModeGraph(FakeGraph):
+            def request(self, path, method="GET", body=None, etag=None):
+                result = super().request(path, method, body, etag)
+                if method == "GET" and "?$expand=fields" in path:
+                    result["fields"]["ProcessingMode"] = "Parallel"
+                return result
+
+        graph = WrongModeGraph()
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        with self.assertRaisesRegex(AuditError, "could not be verified"):
+            audit.start_item(filename="example.txt", source_item_id=42)
+        self.assertEqual(len(graph.items), 1)
+
+    def test_processing_mode_column_must_be_writable_text_with_sufficient_length(self):
+        for variant in ("missing", "readonly", "number", "short"):
+            with self.subTest(variant=variant):
+                graph = FakeGraph()
+                original_pages = graph.pages
+
+                def columns(path):
+                    for column in original_pages(path):
+                        if column.get("name") == "ProcessingMode":
+                            if variant == "missing":
+                                continue
+                            if variant == "readonly":
+                                column["readOnly"] = True
+                            elif variant == "number":
+                                column.pop("text")
+                                column["number"] = {}
+                            elif variant == "short":
+                                column["text"]["maxLength"] = 5
+                        yield column
+
+                graph.pages = columns
+                with self.assertRaises(AuditError):
+                    AuditLog(graph, SETTINGS, processing_mode="Sequential")
+                self.assertEqual(graph.items, {})
+
+    def test_recovery_keeps_legacy_blank_processing_mode(self):
+        graph = FakeGraph()
+        original = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        item, reference = original.start_item(filename="example.txt", source_item_id=42)
+        graph.items[item].pop("ProcessingMode")
+        recovered = AuditLog(graph, SETTINGS)
+        recovered.recover_pending_document(item_id=item, reference=reference,
+                                           filename="example.txt", source_item_id=42)
+        recovered.begin_ai_request(item)
+        self.assertNotIn("ProcessingMode", graph.items[item])
+
+    def test_concurrent_items_receive_distinct_audit_references(self):
+        graph = FakeGraph()
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         barrier = threading.Barrier(4)
 
         def create(number):
@@ -114,7 +268,7 @@ class AuditTests(unittest.TestCase):
                 return result
 
         graph = NoisyReadbackGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.xlsx", source_item_id=137)
         audit.begin_ai_request(item)
         audit.record_ai_cost(item, 0.007717991)
@@ -139,7 +293,7 @@ class AuditTests(unittest.TestCase):
                                 result["fields"]["EstRunCost"] = invalid
                         return result
 
-                audit = AuditLog(InvalidReadbackGraph(), SETTINGS)
+                audit = AuditLog(InvalidReadbackGraph(), SETTINGS, processing_mode="Sequential")
                 item, _ = audit.start_item(filename="example.xlsx", source_item_id=137)
                 audit.begin_ai_request(item)
                 with self.assertRaises(AuditError):
@@ -159,7 +313,7 @@ class AuditTests(unittest.TestCase):
                 return result
 
         graph = SharePointPrecisionGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.docx", source_item_id=16)
         audit.begin_ai_request(item)
         audit.record_ai_cost(item, 0.005733527)
@@ -182,7 +336,7 @@ class AuditTests(unittest.TestCase):
                     self.items[item_id]["EstRunCost"] = body["EstRunCost"] + 0.000001
                 return result
 
-        audit = AuditLog(ChangedCostGraph(), SETTINGS)
+        audit = AuditLog(ChangedCostGraph(), SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.docx", source_item_id=16)
         audit.begin_ai_request(item)
         with self.assertRaisesRegex(AuditError, "could not be verified"):
@@ -191,7 +345,7 @@ class AuditTests(unittest.TestCase):
 
     def test_confidence_is_lowest_across_requests_and_missing_is_unknown(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.txt", source_item_id=42)
         self.assertIsNone(graph.items[item]["AIConfidence"])
         audit.begin_ai_request(item)
@@ -214,7 +368,7 @@ class AuditTests(unittest.TestCase):
 
     def test_invalid_confidence_is_rejected(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.txt", source_item_id=42)
         audit.begin_ai_request(item)
         for value in (True, -1, 101, float("nan"), "80", None):
@@ -224,7 +378,7 @@ class AuditTests(unittest.TestCase):
 
     def test_invalidated_assessment_clears_previously_recorded_confidence(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.txt", source_item_id=42)
         audit.begin_ai_request(item)
         audit.record_ai_cost(item, 0.1)
@@ -236,7 +390,7 @@ class AuditTests(unittest.TestCase):
 
     def test_formula_presence_is_unknown_until_inspected_and_persists(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.xlsx", source_item_id=42)
         self.assertIsNone(graph.items[item]["FormulasPresent"])
         audit.record_formula_presence(item, True)
@@ -250,7 +404,7 @@ class AuditTests(unittest.TestCase):
 
     def test_formula_presence_no_and_changed_result(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.xlsx", source_item_id=42)
         audit.record_formula_presence(item, False)
         self.assertEqual(graph.items[item]["FormulasPresent"], "No")
@@ -259,7 +413,7 @@ class AuditTests(unittest.TestCase):
 
     def test_incomplete_formula_inspection_stays_blank_and_records_risk(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.xlsx", source_item_id=42)
         audit.record_formula_presence(item, None)
         self.assertIsNone(graph.items[item]["FormulasPresent"])
@@ -268,7 +422,7 @@ class AuditTests(unittest.TestCase):
 
     def test_person_assessment_persists_in_pending_and_final_audit_only(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.txt", source_item_id=42)
         audit.record_person_assessment(item, 'AI existing-person assessment: ["current resident"]')
         audit.note_pending(item, "Awaiting verification.")
@@ -278,7 +432,7 @@ class AuditTests(unittest.TestCase):
 
     def test_only_a_recorded_staging_reconciliation_allows_a_retry(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.docx", source_item_id=42)
         audit.finish_item(item, "Fail", "Staging failed: Copy verification failed for destination copy; reconcile it")
         with self.assertRaisesRegex(AuditError, "unresolved"):
@@ -303,7 +457,7 @@ class AuditTests(unittest.TestCase):
         ]:
             with self.subTest(outcome=outcome, notes=notes, cost=cost):
                 graph = FakeGraph()
-                audit = AuditLog(graph, SETTINGS)
+                audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
                 item, _ = audit.start_item(filename="example.docx", source_item_id=42)
                 graph.items[item].update({"Outcome": outcome, "ProcessingNotes": notes,
                                           "EstRunCost": cost, "ReconciliationStatus": STAGING_RECONCILED})
@@ -313,7 +467,7 @@ class AuditTests(unittest.TestCase):
     def test_one_run_keeps_start_timestamp_and_distinguishes_sources(self):
         graph = FakeGraph()
         current = [datetime(2026, 12, 4, 13, 1, tzinfo=timezone.utc)]
-        audit = AuditLog(graph, SETTINGS, now=lambda: current[0])
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential", now=lambda: current[0])
         current[0] += timedelta(minutes=2)
         doc, first = audit.start_item(filename="example.docx", source_item_id=42)
         current[0] += timedelta(minutes=5)
@@ -330,7 +484,7 @@ class AuditTests(unittest.TestCase):
 
     def test_ai_cost_is_unknown_before_request_and_recorded_when_available(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.txt", source_item_id=42)
         audit.begin_ai_request(item)
         self.assertIsNone(graph.items[item]["EstRunCost"])
@@ -345,7 +499,7 @@ class AuditTests(unittest.TestCase):
 
     def test_failed_or_invalid_ai_cost_is_not_recorded_as_zero(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(message_id="message")
         audit.begin_ai_request(item)
         for value in (None, -1, float("nan"), True):
@@ -360,7 +514,7 @@ class AuditTests(unittest.TestCase):
 
     def test_recheck_records_total_and_interruption_leaves_cost_unknown(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(message_id="message")
         audit.begin_ai_request(item)
         audit.record_ai_cost(item, 0.1)
@@ -377,7 +531,7 @@ class AuditTests(unittest.TestCase):
 
     def test_person_diagnostics_survive_recheck_cost_updates_and_finish(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(message_id="message")
         audit.begin_ai_request(item)
         audit.record_ai_cost(item, 0.1)
@@ -397,20 +551,20 @@ class AuditTests(unittest.TestCase):
     def test_collision_waits_and_starts_new_minute_with_one(self):
         graph = FakeGraph()
         current = [datetime(2026, 12, 4, 13, 1, tzinfo=timezone.utc)]
-        first = AuditLog(graph, SETTINGS, now=lambda: current[0])
+        first = AuditLog(graph, SETTINGS, processing_mode="Sequential", now=lambda: current[0])
         first.start_item(message_id="first")
         waits = []
         def wait(_seconds):
             waits.append(True)
             current[0] += timedelta(minutes=1)
-        second = AuditLog(graph, SETTINGS, now=lambda: current[0], sleep=wait)
+        second = AuditLog(graph, SETTINGS, processing_mode="Sequential", now=lambda: current[0], sleep=wait)
         _, reference = second.start_item(message_id="second")
         self.assertEqual(reference, "04122026_1302_1")
         self.assertEqual(len(waits), 1)
 
     def test_failures_and_long_identifiers_stop_without_truncating(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         with self.assertRaisesRegex(AuditError, "column limit"):
             audit.start_item(message_id="x" * 256)
         self.assertEqual(graph.items, {})
@@ -423,9 +577,9 @@ class AuditTests(unittest.TestCase):
         graph = FakeGraph()
         graph.unique = False
         with self.assertRaisesRegex(AuditError, "unique"):
-            AuditLog(graph, SETTINGS)
+            AuditLog(graph, SETTINGS, processing_mode="Sequential")
         graph.unique = True
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(message_id="message")
         with self.assertRaisesRegex(AuditError, "Unsupported"):
             audit.finish_item(item, "Success-ish", "notes")
@@ -439,16 +593,16 @@ class AuditTests(unittest.TestCase):
                     result["fields"]["ProcessingNotes"] = "unexpected"
                 return result
         graph = BadReadGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         with self.assertRaisesRegex(AuditError, "could not be verified"):
             audit.start_item(message_id="message")
         self.assertEqual(len(graph.items), 1)
 
     def test_pre_ai_document_can_be_recovered_but_stale_worker_cannot_start(self):
         graph = FakeGraph()
-        original = AuditLog(graph, SETTINGS)
+        original = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, reference = original.start_item(filename="example.txt", source_item_id=42)
-        recovered = AuditLog(graph, SETTINGS)
+        recovered = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         recovered.recover_pending_document(item_id=item, reference=reference,
                                            filename="example.txt", source_item_id=42)
         self.assertEqual(recovered.pending[item], 42)
@@ -461,7 +615,7 @@ class AuditTests(unittest.TestCase):
         for state in ("attempted", "recorded", "legacy", "identity", "finished"):
             with self.subTest(state=state):
                 graph = FakeGraph()
-                original = AuditLog(graph, SETTINGS)
+                original = AuditLog(graph, SETTINGS, processing_mode="Sequential")
                 item, reference = original.start_item(filename="example.txt", source_item_id=42)
                 if state in ("attempted", "recorded"):
                     original.begin_ai_request(item)
@@ -472,7 +626,7 @@ class AuditTests(unittest.TestCase):
                         "Main Server list item ID: 42\nProcessing started; final outcome pending.")
                 if state == "finished":
                     original.finish_item(item, "Stopped", "A stop.")
-                recovered = AuditLog(graph, SETTINGS)
+                recovered = AuditLog(graph, SETTINGS, processing_mode="Sequential")
                 with self.assertRaisesRegex(AuditError, "reconcile manually"):
                     recovered.recover_pending_document(
                         item_id=item, reference=reference, filename="example.txt",
@@ -481,7 +635,7 @@ class AuditTests(unittest.TestCase):
 
     def test_changed_audit_item_cannot_be_overwritten(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(filename="example.txt", source_item_id=42)
         graph.items[item]["ProcessingNotes"] = "Someone else's update"
         graph.versions[item] += 1
@@ -494,7 +648,7 @@ class AuditTests(unittest.TestCase):
         for state in ("pending", "requested", "usage_recorded", "failed"):
             with self.subTest(state=state):
                 graph = FakeGraph()
-                old = AuditLog(graph, SETTINGS)
+                old = AuditLog(graph, SETTINGS, processing_mode="Sequential")
                 item, _ = old.start_item(filename="before.txt", source_item_id=42)
                 if state in ("requested", "usage_recorded"):
                     old.begin_ai_request(item)
@@ -502,14 +656,14 @@ class AuditTests(unittest.TestCase):
                     old.record_ai_cost(item, 0.001)
                 if state == "failed":
                     old.finish_item(item, "Fail", "Copy failed; reconcile.")
-                restarted = AuditLog(graph, SETTINGS, now=lambda: old.started_at + timedelta(minutes=5))
+                restarted = AuditLog(graph, SETTINGS, processing_mode="Sequential", now=lambda: old.started_at + timedelta(minutes=5))
                 with self.assertRaisesRegex(AuditError, "reconcile"):
                     restarted.start_item(filename="renamed.txt", source_item_id=42)
                 self.assertEqual(len(graph.items), 1)
 
     def test_unrelated_or_completed_audits_do_not_block_new_document(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         finished, _ = audit.start_item(filename="same.txt", source_item_id=42)
         audit.finish_item(finished, "Uncertain", "Reconciled by operator.")
         audit.start_item(filename="same.txt", source_item_id=420)
@@ -523,14 +677,14 @@ class AuditTests(unittest.TestCase):
             with self.subTest(fields=fields):
                 graph = FakeGraph()
                 graph.items["1"] = {"RunReference": "legacy", **fields}
-                audit = AuditLog(graph, SETTINGS)
+                audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
                 with self.assertRaisesRegex(AuditError, "reconcile"):
                     audit.start_item(filename="new.txt", source_item_id=42)
                 self.assertEqual(len(graph.items), 1)
 
     def test_preview_identifies_pending_and_failed_audits_without_exposing_notes(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         pending, _ = audit.start_item(filename="sensitive.txt", source_item_id=42)
         failed, _ = audit.start_item(filename="other.txt", source_item_id=43)
         audit.finish_item(failed, "Fail", "Sensitive details.")
@@ -548,7 +702,7 @@ class AuditTests(unittest.TestCase):
     def test_invalid_audit_outcome_is_reported_and_blocks_processing(self):
         graph = FakeGraph()
         graph.items["1"] = {"RunReference": "legacy", "Outcome": "invalid"}
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         self.assertEqual(audit.unresolved_document_audits(),
                          [{"kind": "invalid_audit_outcome", "audit_item_id": "1"}])
         with self.assertRaisesRegex(AuditError, "reconcile"):
@@ -558,7 +712,7 @@ class AuditTests(unittest.TestCase):
         for state in ("pending", "requested", "failed"):
             with self.subTest(state=state):
                 graph = FakeGraph()
-                audit = AuditLog(graph, SETTINGS)
+                audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
                 item, _ = audit.start_item(message_id="original-message")
                 if state == "requested":
                     audit.begin_ai_request(item)
@@ -571,7 +725,7 @@ class AuditTests(unittest.TestCase):
 
     def test_email_retry_keeps_old_pending_audit_and_creates_new_attempt(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         old, _ = audit.start_item(message_id="original-message")
         audit.note_pending(old, "Email extraction incomplete: Unsupported email content type: text/html")
         previous = graph.items[old].copy()
@@ -582,7 +736,7 @@ class AuditTests(unittest.TestCase):
 
     def test_pending_reason_retains_ai_cost_state(self):
         graph = FakeGraph()
-        audit = AuditLog(graph, SETTINGS)
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
         item, _ = audit.start_item(message_id="message")
         audit.note_pending(item, "Email awaits review.")
         self.assertIn("AI request state: not started.", graph.items[item]["ProcessingNotes"])

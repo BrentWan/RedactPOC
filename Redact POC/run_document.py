@@ -103,7 +103,7 @@ def main(argv=None):
                 if not any(_norm(rule.get("Applies to")) == "file or content" for rule in rules):
                     raise ResetError("This document runner requires at least one supported content rule")
                 pricing_for(settings)
-            audit = AuditLog(graph, settings)
+            audit = AuditLog(graph, settings, processing_mode="Manual")
             audit.ensure_document_clear(source["list_item_id"])
             print(f"Selected Main Server list-item ID: {args.source_id}")
             print(f"Rule snapshot SHA-256: {digest}")

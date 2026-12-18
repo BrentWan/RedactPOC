@@ -103,7 +103,7 @@ class EvaluationTests(unittest.TestCase):
             return io.BytesIO(json.dumps({"model": MODEL, "usage": USAGE, "status": "completed",
                           "output": [{"content": [{"type": "output_text", "text": json.dumps(body)}]}]}).encode())
         audit_graph = AuditGraph()
-        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
         staged = {**STAGED, "audit_item_id": audit_id}
         with patch("test_evaluate_staged_document.RULES", [RULES[3]]), \
@@ -225,7 +225,7 @@ class EvaluationTests(unittest.TestCase):
         self.downloader.download.return_value = data
         self.original["size"] = self.working["size"] = len(data)
         audit_graph = AuditGraph()
-        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         audit_id, _ = self.audit.start_item(filename=SOURCE["name"], source_item_id=42)
         staged = {**STAGED, "audit_item_id": audit_id}
         first = {**EMPTY_EXISTING, "existing_resident_matches": ["Current Resident"],
@@ -301,7 +301,7 @@ class EvaluationTests(unittest.TestCase):
             return io.BytesIO(json.dumps({"model": MODEL, "usage": USAGE, "status": "completed",
                           "output": [{"content": [{"type": "output_text", "text": json.dumps(model_response_facts(body))}]}]}).encode())
         audit_graph = AuditGraph()
-        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
         staged = {**STAGED, "audit_item_id": audit_id}
         with patch.dict(SETTINGS["ai"], {"api_key_env_var": "DOC_TEST_KEY",
@@ -351,7 +351,7 @@ class EvaluationTests(unittest.TestCase):
         for quotation, note in ((text, "subject quotation shortened"),
                                 ("invented subject quotation", "association unverified")):
             audit_graph = AuditGraph()
-            self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+            self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
             audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
             staged = {**STAGED, "audit_item_id": audit_id}
             response["output"][0]["content"][0]["text"] = json.dumps({**body, "subject_evidence": quotation})
@@ -427,7 +427,7 @@ class EvaluationTests(unittest.TestCase):
                 if second is not None:
                     responses.append(response(second))
                 audit_graph = AuditGraph()
-                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
                 audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
                 staged = {**STAGED, "audit_item_id": audit_id}
                 with patch.dict(SETTINGS["ai"], {"api_key_env_var": "DOC_TEST_KEY",
@@ -482,7 +482,7 @@ class EvaluationTests(unittest.TestCase):
                           "ai_confidence": 70, "person_recheck": [
                               {"candidate": "Taylor Sample", "resolution": resolution}]}
                 audit_graph = AuditGraph()
-                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
                 audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
                 staged = {**STAGED, "audit_item_id": audit_id}
                 with patch.dict(SETTINGS["ai"], {"api_key_env_var": "DOC_TEST_KEY",
@@ -553,7 +553,7 @@ class EvaluationTests(unittest.TestCase):
         self.graph.source = source
         self.original["name"] = self.working["name"] = source["name"]
         audit_graph = AuditGraph()
-        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
         staged = {**STAGED, "audit_item_id": audit_id}
         facts = {**EMPTY_EXISTING, "medical": False, "people": [], "people_complete": True,
@@ -631,7 +631,7 @@ class EvaluationTests(unittest.TestCase):
                                         ("uncertain", "uncertain")):
             with self.subTest(classification=classification):
                 audit_graph = AuditGraph()
-                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
                 audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
                 with patch.dict(SETTINGS["ai"], {"api_key_env_var": "DOC_TEST_KEY",
                                                 "responses_endpoint": "https://example.invalid"}), \
@@ -676,7 +676,7 @@ class EvaluationTests(unittest.TestCase):
             }).encode())
 
         audit_graph = AuditGraph()
-        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
         with patch.dict(SETTINGS["ai"], {"api_key_env_var": "DOC_TEST_KEY",
                                         "responses_endpoint": "https://example.invalid"}), \
@@ -878,7 +878,7 @@ class EvaluationTests(unittest.TestCase):
                     item["name"] = source["name"]
                     item["size"] = len(data)
                 audit_graph = AuditGraph()
-                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
                 audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
                 first = model_response_facts({
                     **EMPTY_EXISTING, "medical": True, "medical_person_association": "uncertain",
@@ -1148,7 +1148,7 @@ class EvaluationTests(unittest.TestCase):
         self.graph.source = source
         self.original["name"] = self.working["name"] = source["name"]
         audit_graph = AuditGraph()
-        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
         response = {"model": MODEL, "usage": USAGE, "status": "incomplete", "output": []}
         settings = {**SETTINGS, "ai": {**SETTINGS["ai"], "api_key_env_var": "POC_TEST_KEY",
@@ -1178,7 +1178,7 @@ class EvaluationTests(unittest.TestCase):
         for error, label in errors:
             with self.subTest(error=error):
                 audit_graph = AuditGraph()
-                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
                 audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
                 calls = []
 
@@ -1205,7 +1205,7 @@ class EvaluationTests(unittest.TestCase):
         self.graph.source = source
         self.original["name"] = self.working["name"] = source["name"]
         audit_graph = AuditGraph()
-        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
         calls = []
 
@@ -1246,7 +1246,7 @@ class EvaluationTests(unittest.TestCase):
         self.graph.source = source
         self.original["name"] = self.working["name"] = source["name"]
         audit_graph = AuditGraph()
-        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
         facts = {**EMPTY_EXISTING, "medical": False, "people": [], "people_complete": True,
                  "subject_status": "other", "primary_subject": None}
@@ -1328,7 +1328,7 @@ class EvaluationTests(unittest.TestCase):
                     }).encode())
 
                 audit_graph = AuditGraph()
-                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
                 audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
                 staged = {**STAGED, "audit_item_id": audit_id}
                 with patch.dict(SETTINGS["ai"], {"api_key_env_var": "DOC_TEST_KEY",
@@ -1377,7 +1377,7 @@ class EvaluationTests(unittest.TestCase):
                     }).encode())
 
                 audit_graph = AuditGraph()
-                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
                 audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
                 staged = {**STAGED, "audit_item_id": audit_id}
                 with patch.dict(SETTINGS["ai"], {"api_key_env_var": "DOC_TEST_KEY",
@@ -1438,7 +1438,7 @@ class EvaluationTests(unittest.TestCase):
         for second, expected in cases:
             with self.subTest(second=second):
                 audit_graph = AuditGraph()
-                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+                self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
                 audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
                 staged = {**STAGED, "audit_item_id": audit_id}
                 with patch.dict(SETTINGS["ai"], {"api_key_env_var": "DOC_TEST_KEY",
@@ -1474,7 +1474,7 @@ class EvaluationTests(unittest.TestCase):
                   "subject_evidence": text, "association": "associated",
                   "source_readable": True, "ai_confidence": 70}
         audit_graph = AuditGraph()
-        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS)
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
         audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
         staged = {**STAGED, "audit_item_id": audit_id}
 

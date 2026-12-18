@@ -13,6 +13,7 @@ class CloudRunLockTests(unittest.TestCase):
         self.container = Mock()
         self.blob = Mock()
         self.lease = self.blob.acquire_lease.return_value
+        self.blob.get_blob_properties.return_value = SimpleNamespace(metadata={})
         self.lock = CloudRunLock(self.container, self.blob)
 
     def test_existing_lock_blob_is_leased_and_released_after_success(self):
@@ -40,6 +41,129 @@ class CloudRunLockTests(unittest.TestCase):
         with self.assertRaisesRegex(ResetError, "release is unverified"):
             with self.lock:
                 pass
+
+    def test_enterprise_marker_persists_and_retains_lease_on_clean_exit(self):
+        properties = SimpleNamespace(metadata={"other": "keep"})
+        self.blob.get_blob_properties.return_value = properties
+        self.blob.set_blob_metadata.side_effect = lambda value, lease: setattr(properties, "metadata", value)
+        run_id = "a" * 32
+        with self.assertRaisesRegex(ResetError, "Enterprise.*lock retained"):
+            with self.lock:
+                self.lock.begin_enterprise(run_id)
+                self.assertEqual(self.lock.enterprise_run(), run_id)
+        self.assertEqual(properties.metadata, {"other": "keep", "enterprise_run_id": run_id})
+        self.lease.release.assert_not_called()
+
+    def test_existing_or_malformed_enterprise_marker_blocks_new_runs(self):
+        for marker in ("a" * 32, "", "invalid"):
+            with self.subTest(marker=marker):
+                blob = Mock()
+                blob.get_blob_properties.return_value = SimpleNamespace(
+                    metadata={"enterprise_run_id": marker})
+                lock = CloudRunLock(Mock(), blob)
+                with self.assertRaisesRegex(ResetError, "Enterprise.*reconcil"):
+                    with lock:
+                        self.fail("No processing should start")
+                blob.acquire_lease.return_value.release.assert_not_called()
+                with self.assertRaisesRegex(ResetError, "lock"):
+                    lock.reset_boundary("/audit")
+                with self.assertRaisesRegex(ResetError, "lock"):
+                    lock.destination_registry("site")
+
+    def test_unverified_enterprise_write_still_retains_lease_when_error_is_caught(self):
+        properties = SimpleNamespace(metadata={})
+        self.blob.get_blob_properties.return_value = properties
+
+        def write_then_fail(value, lease):
+            properties.metadata = value
+            raise AzureError("response lost")
+
+        self.blob.set_blob_metadata.side_effect = write_then_fail
+        with self.assertRaisesRegex(ResetError, "Enterprise.*lock retained"):
+            with self.lock:
+                with self.assertRaisesRegex(ResetError, "could not be saved"):
+                    self.lock.begin_enterprise("b" * 32)
+        self.lease.release.assert_not_called()
+
+    def test_enterprise_write_failure_without_a_visible_marker_also_retains_lease(self):
+        self.blob.set_blob_metadata.side_effect = AzureError("response lost")
+        with self.assertRaisesRegex(ResetError, "Enterprise.*lock retained"):
+            with self.lock:
+                with self.assertRaisesRegex(ResetError, "could not be saved"):
+                    self.lock.begin_enterprise("b" * 32)
+        self.lease.release.assert_not_called()
+
+    def test_enterprise_marker_cannot_be_replaced_by_another_run(self):
+        properties = SimpleNamespace(metadata={})
+        self.blob.get_blob_properties.return_value = properties
+        self.blob.set_blob_metadata.side_effect = lambda value, lease: setattr(properties, "metadata", value)
+        with self.assertRaisesRegex(ResetError, "Enterprise.*lock retained"):
+            with self.lock:
+                self.lock.begin_enterprise("a" * 32)
+                with self.assertRaisesRegex(ResetError, "already active"):
+                    self.lock.begin_enterprise("b" * 32)
+        self.assertEqual(properties.metadata["enterprise_run_id"], "a" * 32)
+        self.blob.set_blob_metadata.assert_called_once()
+
+    def test_worker_authorization_requires_matching_verified_run_and_active_lease(self):
+        properties = SimpleNamespace(metadata={})
+        self.blob.get_blob_properties.return_value = properties
+        self.blob.set_blob_metadata.side_effect = lambda value, lease: setattr(properties, "metadata", value)
+        with self.assertRaisesRegex(ResetError, "lock"):
+            self.lock.verify_enterprise_worker("a" * 32)
+        with self.assertRaisesRegex(ResetError, "Enterprise.*lock retained"):
+            with self.lock:
+                with self.assertRaisesRegex(ResetError, "not authorized"):
+                    self.lock.verify_enterprise_worker("a" * 32)
+                self.lock.begin_enterprise("a" * 32)
+                self.lock.verify_enterprise_worker("a" * 32)
+                self.blob.get_blob_properties.assert_called_with(lease=self.lease)
+                with self.assertRaisesRegex(ResetError, "not authorized"):
+                    self.lock.verify_enterprise_worker("b" * 32)
+        with self.assertRaisesRegex(ResetError, "lock"):
+            self.lock.verify_enterprise_worker("a" * 32)
+
+    def test_unverified_marker_write_never_authorizes_a_worker(self):
+        properties = SimpleNamespace(metadata={})
+        self.blob.get_blob_properties.return_value = properties
+
+        def write_then_fail(value, lease):
+            properties.metadata = value
+            raise AzureError("response lost")
+
+        self.blob.set_blob_metadata.side_effect = write_then_fail
+        with self.assertRaisesRegex(ResetError, "Enterprise.*lock retained"):
+            with self.lock:
+                with self.assertRaises(ResetError):
+                    self.lock.begin_enterprise("a" * 32)
+                with self.assertRaisesRegex(ResetError, "not authorized"):
+                    self.lock.verify_enterprise_worker("a" * 32)
+
+    def test_invalid_enterprise_start_is_rejected_without_writing(self):
+        with self.assertRaisesRegex(ResetError, "lock"):
+            self.lock.begin_enterprise("a" * 32)
+        with self.lock:
+            for value in ("invalid", "A" * 32, None):
+                with self.subTest(value=value), self.assertRaises(ResetError):
+                    self.lock.begin_enterprise(value)
+            self.blob.set_blob_metadata.assert_not_called()
+        with self.assertRaisesRegex(ResetError, "lock"):
+            self.lock.begin_enterprise("a" * 32)
+
+    def test_unreadable_coordination_state_never_releases_the_lease(self):
+        self.blob.get_blob_properties.side_effect = AzureError("unavailable")
+        with self.assertRaisesRegex(ResetError, "coordination.*read"):
+            with self.lock:
+                self.fail("No processing should start")
+        self.lease.release.assert_not_called()
+
+    def test_unreadable_coordination_on_exit_retains_the_lease(self):
+        self.blob.get_blob_properties.side_effect = [
+            SimpleNamespace(metadata={}), AzureError("unavailable")]
+        with self.assertRaisesRegex(ResetError, "coordination.*read"):
+            with self.lock:
+                pass
+        self.lease.release.assert_not_called()
 
     def test_reset_boundary_is_durable_and_bound_to_audit_list(self):
         properties = SimpleNamespace(metadata={"other": "keep"})

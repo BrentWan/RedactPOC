@@ -484,7 +484,7 @@ def main(argv=None):
                 raise ResetError("The selected message is missing, ambiguous or already categorised")
             source = selected[0]
             rules, lists, digest, _ = snapshot(Reader(settings))
-            audit = AuditLog(graph, settings)
+            audit = AuditLog(graph, settings, processing_mode="Manual")
             audit.ensure_email_clear(args.message_id, allow_previous=True)
             print(f"Rule snapshot SHA-256: {digest}")
             if label_checks_disabled(settings.get("label_policy")):

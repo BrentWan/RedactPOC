@@ -2,6 +2,7 @@
 import hashlib
 import json
 import base64
+import re
 
 from azure.core.exceptions import AzureError, ResourceExistsError
 
@@ -14,6 +15,9 @@ class CloudRunLock:
         self.container = container
         self.blob = blob
         self.lease = None
+        self._active = False
+        self._enterprise_attempted = False
+        self._enterprise_ready = False
 
     @classmethod
     def from_connection_string(cls, connection_string):
@@ -31,6 +35,8 @@ class CloudRunLock:
             raise ResetError("Azure storage coordination could not be configured") from error
 
     def __enter__(self):
+        if self.lease is not None:
+            raise ResetError("The cloud processing lock is already held or requires reconciliation")
         try:
             try:
                 self.container.create_container()
@@ -43,17 +49,76 @@ class CloudRunLock:
             self.lease = self.blob.acquire_lease(lease_duration=-1)
         except AzureError as error:
             raise ResetError("Cloud processing lock is unavailable; reconcile before retrying") from error
+        if "enterprise_run_id" in self._coordination_metadata():
+            raise ResetError("An Enterprise run requires reconciliation; no processing started")
+        self._active = True
         return self
 
     def __exit__(self, exc_type, exc_value, traceback):
-        if exc_type is None:
-            try:
-                self.lease.release()
-            except AzureError as error:
-                raise ResetError("Cloud processing lock release is unverified; reconcile before retrying") from error
+        try:
+            if exc_type is None:
+                metadata = self._coordination_metadata()
+                if self._enterprise_attempted or "enterprise_run_id" in metadata:
+                    raise ResetError("Enterprise run requires reconciliation; lock retained")
+                try:
+                    self.lease.release()
+                except AzureError as error:
+                    raise ResetError("Cloud processing lock release is unverified; reconcile before retrying") from error
+                self.lease = None
+        finally:
+            self._active = False
+            self._enterprise_ready = False
+
+    def _coordination_metadata(self):
+        if self.lease is None:
+            raise ResetError("The cloud processing lock is required for coordination")
+        try:
+            metadata = self.blob.get_blob_properties(lease=self.lease).metadata
+        except AzureError as error:
+            raise ResetError("Cloud coordination state could not be read; reconcile before retrying") from error
+        if metadata is None:
+            return {}
+        if not isinstance(metadata, dict):
+            raise ResetError("Cloud coordination state is invalid; reconcile before retrying")
+        return dict(metadata)
+
+    def enterprise_run(self):
+        if not self._active:
+            raise ResetError("The cloud processing lock is required for Enterprise coordination")
+        metadata = self._coordination_metadata()
+        if "enterprise_run_id" not in metadata:
+            return None
+        run_id = metadata["enterprise_run_id"]
+        if not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None:
+            raise ResetError("Enterprise coordination state is invalid; reconcile before retrying")
+        return run_id
+
+    def begin_enterprise(self, run_id):
+        if not self._active:
+            raise ResetError("The cloud processing lock is required for Enterprise coordination")
+        if not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None:
+            raise ResetError("A valid Enterprise run ID is required")
+        metadata = self._coordination_metadata()
+        if self._enterprise_attempted or "enterprise_run_id" in metadata:
+            raise ResetError("Enterprise coordination is already active; reconcile before continuing")
+        metadata["enterprise_run_id"] = run_id
+        self._enterprise_attempted = True
+        try:
+            self.blob.set_blob_metadata(metadata, lease=self.lease)
+        except AzureError as error:
+            raise ResetError("Enterprise coordination could not be saved; reconcile before retrying") from error
+        if self.enterprise_run() != run_id:
+            raise ResetError("Enterprise coordination could not be verified; reconcile before retrying")
+        self._enterprise_ready = True
+
+    def verify_enterprise_worker(self, run_id):
+        if not self._active:
+            raise ResetError("The cloud processing lock is required for Enterprise workers")
+        if not self._enterprise_ready or self.enterprise_run() != run_id:
+            raise ResetError("Enterprise worker is not authorized for this run; reconcile")
 
     def reset_boundary(self, audit_base):
-        if self.lease is None:
+        if not self._active:
             raise ResetError("The cloud lock is required to read the reset boundary")
         try:
             metadata = self.blob.get_blob_properties(lease=self.lease).metadata or {}
@@ -70,7 +135,7 @@ class CloudRunLock:
         return int(limit)
 
     def set_reset_boundary(self, audit_base, highwater):
-        if (self.lease is None or isinstance(highwater, bool)
+        if (not self._active or isinstance(highwater, bool)
                 or not isinstance(highwater, int) or highwater < 0):
             raise ResetError("The cloud lock and a valid audit boundary are required")
         try:
@@ -116,7 +181,7 @@ class CloudRunLock:
         return libraries
 
     def destination_registry(self, site_id):
-        if self.lease is None or not isinstance(site_id, str) or not site_id:
+        if not self._active or not isinstance(site_id, str) or not site_id:
             raise ResetError("The cloud lock and site identity are required for destination tracking")
         try:
             metadata = self.blob.get_blob_properties(lease=self.lease).metadata or {}
@@ -126,7 +191,7 @@ class CloudRunLock:
         return [] if encoded is None else self._decode_destination_registry(site_id, encoded)
 
     def set_destination_registry(self, site_id, libraries):
-        if self.lease is None or not isinstance(site_id, str) or not site_id:
+        if not self._active or not isinstance(site_id, str) or not site_id:
             raise ResetError("The cloud lock and site identity are required for destination tracking")
         try:
             encoded = base64.b64encode(json.dumps(

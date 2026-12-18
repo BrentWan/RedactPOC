@@ -19,6 +19,7 @@ class FakeGraph:
         self.value = value
         self.reset = reset
         self.mode = mode
+        self.mode_choices = ["Sequential", "Parallel"]
         self.version = 1
         self.item_count = 1
         self.patches = []
@@ -49,7 +50,7 @@ class FakeGraph:
             yield {"name": "ResetRedactionProcess", "displayName": "Reset Redaction Process",
                    "choice": {"choices": ["No", "Yes", "In Process"], "allowTextEntry": False}}
             yield {"name": "ProcessingMode", "displayName": "Processing Mode",
-                   "choice": {"choices": ["Sequential", "Parallel"], "allowTextEntry": False}}
+                   "choice": {"choices": self.mode_choices, "allowTextEntry": False}}
         else:
             yield from ({"id": str(index + 1)} for index in range(self.item_count))
 
@@ -149,6 +150,23 @@ class InitiationControlTests(unittest.TestCase):
         graph.mode = "Sequential"
         graph.version += 1
         self.assertEqual(control.claim()["mode"], "Sequential")
+
+    def test_enterprise_choice_preserves_existing_modes_but_cannot_be_started(self):
+        for choice in ("Enterprise", "enterprise"):
+            for mode in ("Sequential", "Parallel", choice):
+                with self.subTest(choice=choice, mode=mode):
+                    graph = FakeGraph(mode=mode)
+                    graph.mode_choices.append(choice)
+                    control = InitiationControl(graph, SETTINGS)
+                    if mode == choice:
+                        with self.assertRaisesRegex(ControlRequestBlocked, "not available"):
+                            control.claim()
+                        self.assertEqual(graph.patches, [])
+                    else:
+                        claim = control.claim()
+                        self.assertEqual(claim["mode"], mode)
+                        control.finish(claim)
+                        self.assertEqual(graph.value, "No")
 
     def test_missing_or_invalid_mode_blocks_test_without_claiming(self):
         for mode in (None, "", "parallel", ["Parallel"]):

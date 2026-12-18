@@ -51,11 +51,18 @@ class InitiationControl:
             raise ResetError(f"{display} is missing, ambiguous or read-only")
         choice = matches[0].get("choice")
         choices = choice.get("choices") if isinstance(choice, dict) else None
+        allowed_choices = {"Sequential", "Parallel"}
         if (not isinstance(choice, dict) or not isinstance(choices, list)
                 or any(not isinstance(value, str) for value in choices)
-                or set(choices) != {"Sequential", "Parallel"} or choice.get("allowTextEntry")
+                or not allowed_choices.issubset(choices)
+                or len(choices) != len(set(choices))
+                or any(value not in allowed_choices and value.casefold() != "enterprise"
+                       for value in choices)
+                or sum(value.casefold() == "enterprise" for value in choices) > 1
+                or choice.get("allowTextEntry")
                 or choice.get("displayAs") == "checkBoxes"):
-            raise ResetError(f"{display} must be a single choice containing Sequential and Parallel")
+            raise ResetError(f"{display} must be a single choice containing Sequential and Parallel"
+                             " with an optional Enterprise choice")
         self.mode_field = matches[0]["name"]
         if self.mode_field in self.fields.values():
             raise ResetError("Processing mode and action controls must be distinct")
@@ -87,6 +94,8 @@ class InitiationControl:
         if len(requested) != 1:
             raise ControlRequestBlocked("Test and reset cannot both be requested at the same time")
         action = requested[0]
+        if action == "test" and isinstance(mode, str) and mode.casefold() == "enterprise":
+            raise ControlRequestBlocked("Enterprise processing is not available yet; no items were processed")
         if action == "test" and (not isinstance(mode, str) or mode not in {"Sequential", "Parallel"}):
             raise ControlRequestBlocked("Processing Mode must be set to Sequential or Parallel")
         field = self.fields[action]

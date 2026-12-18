@@ -356,6 +356,31 @@ class PocTests(unittest.TestCase):
         self.assertEqual(run_poc.decide_content(rules, lists, facts)[0], "ready_after_redaction")
         self.assertEqual(run_poc.decide_content(changed, lists, facts)[0], "do_not_share")
 
+    def test_frozen_snapshot_restores_rules_and_lists_without_rereading_sources(self):
+        reader = FakeReader()
+        rules, lists, _, saved = run_poc.snapshot(reader)
+        serialised = json.loads(json.dumps(saved))
+        reader.rules.clear()
+        restored_rules, restored_lists = run_poc.restore_snapshot(serialised)
+        self.assertEqual(restored_rules, rules)
+        self.assertEqual(restored_lists, lists)
+        serialised["rules"][0]["Rule Name"] = "changed"
+        self.assertEqual(restored_rules, rules)
+
+    def test_frozen_snapshot_rejects_missing_or_invalid_rules_and_lists(self):
+        _, _, _, saved = run_poc.snapshot(FakeReader())
+        invalid = [
+            {},
+            {"rules": saved["rules"], "lists": {}},
+            {**saved, "rules": ["not a rule"]},
+            {**saved, "lists": {**saved["lists"], "former staff list": ["Jane Example"]}},
+            {**saved, "lists": {**saved["lists"], "former staff list": ["jane example", "jane example"]}},
+            {**saved, "rules": [{**saved["rules"][0], "Matched Action": "share everything"}]},
+        ]
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(run_poc.PocError):
+                run_poc.restore_snapshot(value)
+
     def test_existing_context_is_not_an_allowed_rule_match_or_exemption(self):
         context_only = {"medical": False, "people": ["Current Staff"], "people_complete": True,
                         "subject_status": "other", "primary_subject": None}

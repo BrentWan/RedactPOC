@@ -3,9 +3,11 @@ import threading
 import time
 import unittest
 from contextlib import ExitStack
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from batch_runner import BATCH_START_BUDGET_SECONDS, run_batch
+from cloud_lock import CloudRunLock
 from initiation_control import ControlRequestBlocked
 from reset_poc import WORKING_LIBRARIES, ResetError
 from test_initiation_control import FakeGraph as ControlGraph, SETTINGS as CONTROL_SETTINGS
@@ -64,6 +66,43 @@ class BatchTests(unittest.TestCase):
         self.document.assert_called_once()
         self.email.assert_called_once()
         self.control.finish.assert_called_once_with(self.control.claim.return_value)
+
+    def test_selected_mode_is_passed_to_audit(self):
+        for mode in ("Sequential", "Parallel"):
+            with self.subTest(mode=mode):
+                self.control.claim.return_value["mode"] = mode
+                with patch("batch_runner.AuditLog", return_value=self.audit) as audit:
+                    run_batch(self.graph, SETTINGS, self.lock)
+                audit.assert_called_once_with(self.graph, SETTINGS, processing_mode=mode)
+
+    def test_enterprise_choice_is_blocked_before_claim_or_processing(self):
+        from initiation_control import InitiationControl
+
+        graph = ControlGraph(mode="Enterprise")
+        graph.mode_choices.append("Enterprise")
+        control = InitiationControl(graph, CONTROL_SETTINGS)
+        with patch("batch_runner.InitiationControl", return_value=control):
+            result = run_batch(self.graph, SETTINGS, self.lock)
+        self.assertEqual(result["status"], "blocked")
+        self.assertIn("not available", result["reason"])
+        self.assertEqual(graph.patches, [])
+        self.document.assert_not_called()
+        self.email.assert_not_called()
+
+    def test_enterprise_marker_blocks_batch_before_control_claim_for_both_modes(self):
+        for mode in ("Sequential", "Parallel"):
+            with self.subTest(mode=mode):
+                self.control.claim.return_value["mode"] = mode
+                blob = Mock()
+                blob.get_blob_properties.return_value = SimpleNamespace(
+                    metadata={"enterprise_run_id": "a" * 32})
+                lock = CloudRunLock(Mock(), blob)
+                with self.assertRaisesRegex(ResetError, "Enterprise.*reconcil"):
+                    run_batch(self.graph, SETTINGS, lock)
+                self.control.claim.assert_not_called()
+                self.document.assert_not_called()
+                self.email.assert_not_called()
+                blob.acquire_lease.return_value.release.assert_not_called()
 
     def test_default_mode_processes_documents_before_emails_without_workers(self):
         order = []
