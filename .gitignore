@@ -7,6 +7,7 @@
 !/Redact POC/
 !/Redact Function/
 !/Redact Coordinator/
+!/Redact Enterprise Worker/
 
 /.vscode/*
 !/.vscode/extensions.json
@@ -19,6 +20,16 @@
 !/Redact POC/sharepoint-settings.example.json
 !/Redact POC/*.py
 !/Redact POC/requirements*.txt
+!/Redact POC/enterprise_deploy/
+/Redact POC/enterprise_deploy/*
+!/Redact POC/enterprise_deploy/*.py
+!/Redact POC/enterprise_deploy/*.md
+!/Redact POC/enterprise_deploy/*.template.json
+!/Redact POC/enterprise_deploy/infra/
+/Redact POC/enterprise_deploy/infra/*
+!/Redact POC/enterprise_deploy/infra/*.bicep
+!/Redact POC/enterprise_deploy/infra/main.dev.bicepparam
+!/Redact POC/enterprise_deploy/infra/*.md
 
 /Redact Function/*
 !/Redact Function/.funcignore
@@ -32,6 +43,13 @@
 !/Redact Coordinator/*.py
 !/Redact Coordinator/host.json
 !/Redact Coordinator/requirements.txt
+
+/Redact Enterprise Worker/*
+!/Redact Enterprise Worker/.funcignore
+!/Redact Enterprise Worker/*.py
+!/Redact Enterprise Worker/host.json
+!/Redact Enterprise Worker/requirements.txt
+!/Redact Enterprise Worker/README.txt
 
 # Exclude credentials, environment-specific configuration and generated files
 # even when a parent directory is allowlisted.

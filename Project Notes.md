@@ -12,6 +12,42 @@ Enterprise foundations below are substantial but remain local, unconnected
 and unsafe for live workloads. The separate coordinator's admission endpoint
 still returns 503; Enterprise is not ready to run or deploy.
 
+### Decisions and checks - 23 Dec 2026 (afternoon)
+
+- **Decision:** the Enterprise pilot goes in a NEW resource group in the dev
+  tenant (UK South), separate from the existing POC resources. Nothing has been
+  created; deployment still needs explicit approval.
+- **Flex checks (Microsoft Learn / Azure samples):** Python 3.12 is supported on
+  Flex Consumption; instance sizes 512/2048/4096 MB; max 1,000 instances;
+  `maximumInstanceCount` range 40-1000 (sample comment, not reference page).
+  Still unconfirmed: `apryse-sdk` (private index) on Flex Linux, and whether the
+  existing app is Linux or Windows.
+- **Bicep:** CLI v0.50.24 installed locally; `main.bicep` compiles with no
+  errors or warnings. `main.dev.bicepparam` is a placeholder and only compiles
+  once a real 3-10 character `namePrefix` is supplied.
+- **DEPLOYED (approved by user), 23 Dec 2026:** resource group
+  `rg-redact-enterprise-pilot` (UK South, dev subscription), prefix `redent`.
+  Deployments `redent-pilot-01` (base) and `redent-pilot-02` (jobs table,
+  snapshot + coordination containers, worker roles/settings). Resources: Flex
+  Consumption Linux apps `func-redent-coord-5yrpld` and `func-redent-work-5yrpld`
+  (Python 3.12, 4096 MB worker, max 40 instances), storage `redentent5yrpld`
+  (admission + jobs tables, work queue, work/snapshots/coordination containers)
+  and `redenthost5yrpld` (host/packages), Log Analytics (1 GB/day cap), App
+  Insights, two managed identities, custom no-delete table role. No code is
+  published yet. Worker and sweeper are DISABLED (`ENTERPRISE_*_ENABLED=false`).
+  Costs: usage-billed, idle cost expected very small, not measured.
+- **New local app `Redact Enterprise Worker\`:** queue-trigger worker + timer
+  sweeper wrapping the Enterprise library; fail-closed; 26 tests pass.
+  Coordination marker is read-only blob metadata in the new Enterprise storage
+  (design decision: keep separate from POC storage).
+- **Not yet done:** publish code to both apps (needs the Apryse index key at
+  build time; first real test of `apryse-sdk` on Flex Linux); set
+  `APRYSE_LICENSE_KEY`, AI key and sweeper run id (post-deploy, no secrets in
+  files); Sites.Selected grant for the NEW worker identity
+  (`44707e35-cf3c-4059-b6e4-3cfbd6e188c4`) plus Exchange RBAC; Easy Auth and
+  alerts; reconciliation entry point; cloud_lock/verifier/readers not packaged;
+  dynamic destinations refused; Enterprise still blocked in Redact Initiation.
+
 ### Enterprise: immediate next work
 
 1. **Resume the coordinator security boundary.** Review the existing separate

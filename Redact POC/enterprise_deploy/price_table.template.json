@@ -1,0 +1,128 @@
+{
+  "_label": "PUBLIC LIST PRICE, NOT A CONTRACT RATE - Azure retail list prices for UK South; replace with your EA/CSP/negotiated rates before any commercial use",
+  "_how_to_use": "Top-level required fields feed enterprise_cost_report.validate_price_table. Fields set to null are deliberately unresolved and make the report fail closed. Resolve them with enterprise_price_table_loader.build_price_table (see price_notes.md); do not guess them.",
+  "source": "PUBLIC LIST PRICE, NOT A CONTRACT RATE. Azure Retail Prices API https://prices.azure.com/api/retail/prices (armRegionName=uksouth, currencyCode=USD, priceType=Consumption), retrieved 2026-12-23. Per-meter sources are in 'components'.",
+  "currency": "USD",
+  "retrieved": "2026-12-23",
+  "region": "uksouth",
+  "ai_model": "GPT-4o 2024-11-20, deployment 'gpt-4o', Standard (regional) deployment, resource brent-0239-devprogram-resource",
+  "ai_input_price_per_million_tokens": 3.025,
+  "ai_output_price_per_million_tokens": 12.1,
+  "storage_price_per_10k_transactions": null,
+  "queue_price_per_10k_operations": 0.004,
+  "hosting_cost_per_worker_hour": null,
+  "unresolved": {
+    "storage_price_per_10k_transactions": "Blended rate; needs the Table/Blob read/write mix of the real workload (Blob writes cost about 164x Table writes). Use build_price_table(storage_mix=...).",
+    "hosting_cost_per_worker_hour": "Depends on hosting plan and instance size (Flex memory size, or Premium SKU) and what one 'worker' means. Use build_price_table(hosting=...)."
+  },
+  "components": {
+    "ai": {
+      "ai_input_price_per_million_tokens": {
+        "value": 3.025, "unit": "USD per 1M tokens", "meter_name": "gpt 4o 1120 Inp regnl Tokens",
+        "meter_id": "f1801377-7120-5cbe-ab36-781d2b5c040d", "retail_price_api_value": "0.003025 USD per 1K tokens",
+        "source": "https://prices.azure.com/api/retail/prices?currencyCode='USD'&$filter=armRegionName eq 'uksouth' and serviceName eq 'Foundry Models' and contains(meterName,'1120')",
+        "retrieved": "2026-12-23", "effective_start": "2025-12-01",
+        "assumptions": "Standard regional (not Global, not Data Zone, not Batch, not Provisioned) text input. Image/vision input tokens are billed as input tokens at this rate. Matches the 4 Dec 2026 POC rate."
+      },
+      "ai_cached_input_price_per_million_tokens": {
+        "value": 1.513, "unit": "USD per 1M tokens", "meter_name": "gpt 4o 1120 cached Inp regnl Tokens",
+        "meter_id": "2da83c61-96ff-52f9-9643-fbd88cb2bb61", "retail_price_api_value": "0.001513 USD per 1K tokens",
+        "source": "https://prices.azure.com/api/retail/prices?currencyCode='USD'&$filter=armRegionName eq 'uksouth' and serviceName eq 'Foundry Models' and contains(meterName,'1120')",
+        "retrieved": "2026-12-23", "effective_start": "2025-12-01",
+        "assumptions": "Informational only: enterprise_cost_report has no cached-input field and prices all input tokens at the uncached rate (an overstatement when caching occurs). estimate_ai_cost.py does use it."
+      },
+      "ai_output_price_per_million_tokens": {
+        "value": 12.1, "unit": "USD per 1M tokens", "meter_name": "gpt 4o 1120 Outp regnl Tokens",
+        "meter_id": "e9d8c23d-6be6-5865-8fb0-d5bcac8a83d4", "retail_price_api_value": "0.0121 USD per 1K tokens",
+        "source": "https://prices.azure.com/api/retail/prices?currencyCode='USD'&$filter=armRegionName eq 'uksouth' and serviceName eq 'Foundry Models' and contains(meterName,'1120')",
+        "retrieved": "2026-12-23", "effective_start": "2025-12-01",
+        "assumptions": "Standard regional output tokens."
+      },
+      "unit_conversion": "API unit is 1K tokens; x1000 gives per 1M tokens."
+    },
+    "queue": {
+      "queue_price_per_10k_operations": {
+        "value": 0.004, "unit": "USD per 10K operations", "product": "Queues v2", "sku": "Standard LRS (ZRS identical)",
+        "meter_name": "LRS Class 1 Operations / LRS Class 2 Operations / ZRS Class 1 and Class 2 Operations",
+        "meter_ids": ["d92e7803-4de4-4a9c-b030-91680fc6931b", "390302a5-9f38-40b2-b3f0-a22b802122df", "4d9cec26-a071-4f25-a229-5601984b3bb2", "828efeb6-ca83-4282-8ed9-1fa94b6d5234"],
+        "source": "https://prices.azure.com/api/retail/prices?currencyCode='USD'&$filter=armRegionName eq 'uksouth' and serviceName eq 'Storage' and productName eq 'Queues v2'",
+        "retrieved": "2026-12-23",
+        "assumptions": "General-purpose v2 account (the 'Queues v2' product). Class 1 and Class 2 are the same price, so one rate covers any operation mix. The older 'Queues' product (GPv1) is not used."
+      },
+      "data_stored_per_gb_month": {"LRS": 0.045, "ZRS": 0.0562, "unit": "USD per GB per month", "meter_name": "LRS Data Stored / ZRS Data Stored", "note": "Not in the cost report; informational."}
+    },
+    "storage": {
+      "chosen_redundancy_default": "LRS",
+      "redundancy_note": "The project does not record the storage account redundancy; LRS is the template default and ZRS is given alongside. Confirm the account's actual SKU.",
+      "table_operations_per_10k": {
+        "LRS": {"read": 0.00036, "write": 0.00036, "batch_write": 0.00036, "delete": 0.00036, "list": 0.00036, "scan": 0.00036},
+        "ZRS": {"read": 0.00036, "write": 0.00036, "batch_write": 0.00036, "delete": 0.00036, "list": 0.00036, "scan": 0.00036},
+        "unit": "USD per 10K transactions", "product": "Tables", "sku": "Standard LRS / Standard ZRS",
+        "meter_name": "Read/Write/Batch Write/Delete/List/Scan Operations",
+        "meter_ids": ["12da282f-7e96-49e2-983a-9a65da2a4866", "9cb0bde8-bc0d-468c-8423-a25fe06779d3", "b9e5e77c-a0b3-4a2c-9b8b-57fa54f31c52", "e3a600a6-5a85-4679-9721-1c0d192ed142"],
+        "source": "https://prices.azure.com/api/retail/prices?currencyCode='USD'&$filter=armRegionName eq 'uksouth' and serviceName eq 'Storage' and productName eq 'Tables'",
+        "retrieved": "2026-12-23",
+        "assumptions": "The 'Standard' SKU family was used. The API also lists an 'Account Encrypted' Tables family at much higher operation prices (read 0.00625, write 0.0312, batch 0.0938 USD/10K); it was not used because the project does not state that account type. Confirm which applies to the real account."
+      },
+      "blob_hot_operations_per_10k": {
+        "LRS": {"read": 0.0047, "write": 0.059, "other": 0.0047, "list_and_create_container": 0.059},
+        "ZRS": {"read": 0.0047, "write": 0.07375, "other": 0.0047, "list_and_create_container": 0.07375},
+        "unit": "USD per 10K operations", "product": "General Block Blob v2", "sku": "Hot LRS / Hot ZRS",
+        "meter_name": "Hot Read Operations / Hot LRS Write Operations / Hot ZRS Write Operations / All Other Operations",
+        "meter_ids": ["6196d4b3-8056-4d9c-bf78-3793461a8fbb", "21b293cd-60dc-418f-9b98-2b452ed0de09", "52ee1b6a-fe1c-45ab-a429-a12362991a7e", "2bc281aa-ea2b-41db-a0ee-a8ee8019fa10"],
+        "source": "https://prices.azure.com/api/retail/prices?currencyCode='USD'&$filter=armRegionName eq 'uksouth' and serviceName eq 'Storage' and productName eq 'General Block Blob v2'",
+        "retrieved": "2026-12-23",
+        "assumptions": "Hot access tier, flat namespace (not Hierarchical Namespace). No separate delete meter was returned for flat-namespace Hot, so delete is not priced here (confirm on the pricing page); 'other' uses the All Other Operations meter. Cool/cold tiers were not used."
+      },
+      "data_stored_per_gb_month": {
+        "table": {"LRS": 0.0462, "ZRS": 0.0578},
+        "blob_hot_first_50TB": {"LRS": 0.0192, "ZRS": 0.024},
+        "unit": "USD per GB per month", "note": "Not in the cost report; informational. Blob price is the first tier (tier 0) only."
+      }
+    },
+    "hosting": {
+      "flex_consumption": {
+        "on_demand_execution_per_gb_second": {"value": 0.000037, "free_grant_gb_seconds_per_month": 100000, "meter_name": "On Demand Execution Time", "meter_id": "83e86544-f6ec-54ea-a738-7198e1c1315a"},
+        "on_demand_executions_per_10": {"value": 0.000004, "free_grant_units_of_10_per_month": 25000, "meter_name": "On Demand Total Executions", "meter_id": "e4b62849-af8a-5188-9366-cc87992e31ea"},
+        "always_ready_baseline_per_gb_second": {"value": 0.000005, "meter_name": "Always Ready Baseline", "meter_id": "60069c22-113e-54f9-a035-f4a330015e8f"},
+        "always_ready_execution_per_gb_second": {"value": 0.000019, "meter_name": "Always Ready Execution Time", "meter_id": "d35505c5-1e26-5c14-8760-8986468474b7"},
+        "always_ready_executions_per_10": {"value": 0.000004, "meter_name": "Always Ready Total Executions", "meter_id": "5d706481-4af0-5c97-a928-e7d29fb70e1f"},
+        "unit": "USD", "product": "Flex Consumption",
+        "source": "https://prices.azure.com/api/retail/prices?currencyCode='USD'&$filter=armRegionName eq 'uksouth' and serviceName eq 'Functions' and priceType eq 'Consumption'",
+        "retrieved": "2026-12-23",
+        "assumptions": "Tiered meters: the free grant applies below tierMinimumUnits, then the price applies. The loader ignores the monthly free grant (conservative for a 500,000-file run). Billed GB-seconds use the configured instance memory size (the API does not say which sizes exist - take it from the Function App configuration). Per-execution charges and the Always Ready execution/baseline split are per Microsoft's billing model and need confirming against your deployment."
+      },
+      "premium": {
+        "vcpu_per_hour": {"value": 0.185, "meter_name": "Premium vCPU Duration", "meter_id": "e505f6cf-93cd-42ac-bfb2-3c6c442c8b3e"},
+        "memory_per_gib_hour": {"value": 0.0132, "meter_name": "Premium Memory Duration", "meter_id": "11287a32-ac83-4222-96ae-492e2de9c5b9"},
+        "unit": "USD", "product": "Premium Functions",
+        "source": "https://prices.azure.com/api/retail/prices?currencyCode='USD'&$filter=armRegionName eq 'uksouth' and serviceName eq 'Functions' and priceType eq 'Consumption'",
+        "retrieved": "2026-12-23",
+        "assumptions": "Per-second billing of vCPU and memory allocated to running instances; the minimum always-warm instance count is billed even when idle and is not included here. Premium plan SKU shapes (vCPU/GiB per instance) were not retrieved - supply them."
+      }
+    },
+    "monitoring": {
+      "log_analytics_ingestion_per_gb": {
+        "value": 2.88, "free_gb_per_month_tier": 5, "unit": "USD per GB", "product": "Log Analytics", "sku": "Analytics Logs",
+        "meter_name": "Analytics Logs Data Ingestion", "meter_id": "d664ef7a-c553-4b1c-a2ae-1a44ea5ed8ce",
+        "source": "https://prices.azure.com/api/retail/prices?currencyCode='USD'&$filter=armRegionName eq 'uksouth' and serviceName eq 'Log Analytics' and priceType eq 'Consumption'",
+        "retrieved": "2026-12-23",
+        "assumptions": "Pay-as-you-go. Workspace-based Application Insights telemetry is billed through this Log Analytics ingestion meter; 5 GB/month shown as a free tier minimum unit. Commitment tiers (cheaper per GB) are not included."
+      },
+      "log_analytics_retention_per_gb_month": {"value": 0.13, "meter_name": "Analytics Logs Data Retention", "meter_id": "b1ea455c-26fc-40a1-b16b-86ad898f4fc5", "unit": "USD per GB per month"},
+      "basic_logs_ingestion_per_gb": {"value": 0.625, "meter_name": "Basic Logs Data Ingestion", "meter_id": "8faccbc9-7cd1-5285-a1ce-4dfec47ee0e6"},
+      "auxiliary_logs_ingestion_per_gb": {"value": 0.06, "meter_name": "Auxiliary Logs Data Ingestion", "meter_id": "c8b67838-33af-5af5-accf-2a84db95fee2"},
+      "note": "monitoring_cost_total in enterprise_cost_model is a caller assumption: expected GB ingested x the ingestion rate above. The GB volume is NOT known and is not supplied."
+    }
+  },
+  "gbp_reference_not_for_calculation": {
+    "_note": "GBP list prices from the same API (currencyCode='GBP'), retrieved 2026-12-23. The API rounds GBP to 4 decimal places, so small per-unit meters lose precision (all Flex Consumption GB-second and per-execution meters return 0.0000). Therefore the calculation table above is USD. Use these only for reference.",
+    "ai_input_gbp_per_million": 2.3, "ai_cached_input_gbp_per_million": 1.2, "ai_output_gbp_per_million": 9.2,
+    "queue_gbp_per_10k": 0.0031, "table_op_gbp_per_10k": 0.0003,
+    "blob_hot_lrs_gbp_per_10k": {"read": 0.0036, "write": 0.045, "other": 0.0036},
+    "blob_hot_zrs_gbp_per_10k": {"read": 0.0036, "write": 0.0562, "other": 0.0036},
+    "premium_vcpu_gbp_per_hour": 0.1411, "premium_memory_gbp_per_gib_hour": 0.0101,
+    "flex_consumption_gbp": null,
+    "log_analytics_ingestion_gbp_per_gb": 2.196, "log_analytics_retention_gbp_per_gb_month": 0.0991
+  }
+}

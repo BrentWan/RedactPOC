@@ -1,0 +1,76 @@
+{
+  "_comment": "UNVALIDATED DRAFT TEMPLATE. Placeholders only; no secrets. Copy to a private file outside source control, replace every <...> value, then run enterprise_config_check.py. Authentication is managed identity only; never add keys, SAS tokens, connection strings or client secrets.",
+  "schema_version": 1,
+  "deployment_kind": "<pilot|production>",
+  "client": {
+    "name": "<client organisation name>",
+    "tenant_id": "<client Entra tenant GUID>"
+  },
+  "azure": {
+    "subscription_id": "<client subscription GUID>",
+    "resource_group": "<resource group name>",
+    "region": "<azure region, e.g. uksouth>"
+  },
+  "identities": {
+    "coordinator_managed_identity_client_id": "<GUID>",
+    "coordinator_principal_object_id": "<GUID>",
+    "worker_managed_identity_client_id": "<GUID>",
+    "worker_principal_object_id": "<GUID>"
+  },
+  "storage": {
+    "enterprise_account": "<new dedicated Enterprise storage account, 3-24 lowercase alphanumerics>",
+    "existing_function_account": "<existing Function storage account, must differ>",
+    "admission_table": "<table name>",
+    "allow_shared_key_access": false
+  },
+  "hosting": {
+    "coordinator_function_app": "<separate coordinator Function App name>",
+    "worker_function_app": "<worker Function App name>"
+  },
+  "sharepoint": {
+    "site_url": "<https://client-tenant.sharepoint.com/sites/site>",
+    "access_model": "sites_selected",
+    "library_urls": {
+      "main_server": "<library URL under site_url>",
+      "processing": "<library URL under site_url>",
+      "processed": "<library URL under site_url>",
+      "to_be_checked": "<library URL under site_url>",
+      "uncertain": "<library URL under site_url>"
+    },
+    "list_urls": {
+      "redaction_rules": "<list URL under site_url>",
+      "redaction_runs": "<list URL under site_url>",
+      "redaction_initiation": "<list URL under site_url>",
+      "former_residents": "<list URL under site_url>",
+      "former_staff": "<list URL under site_url>",
+      "closed_services": "<list URL under site_url>",
+      "existing_residents": "<list URL under site_url>",
+      "existing_staff": "<list URL under site_url>",
+      "existing_services": "<list URL under site_url>"
+    }
+  },
+  "mailbox": {
+    "shared_mailbox": "<shared mailbox address>",
+    "mail_folder_path": "<Inbox/folder>",
+    "access_scoped_to_mailbox": true
+  },
+  "ai": {
+    "responses_endpoint": "<https://client-resource.services.ai.azure.com/openai/v1/responses>",
+    "deployment": "<deployment name>",
+    "authentication": "managed_identity",
+    "pricing_basis_confirmed": false
+  },
+  "monitoring": {
+    "log_analytics_workspace_resource_id": "<resource ID>",
+    "alert_contact_group": "<distribution list or action group name>",
+    "budget_alert_configured": false
+  },
+  "recovery": {
+    "retention_days": 0,
+    "recovery_test_reference": "<ticket or document reference for completed recovery test>"
+  },
+  "pilot": {
+    "disposable_data_only": true,
+    "approval_reference": "<separate written approval reference>"
+  }
+}
