@@ -1,8 +1,109 @@
 # Project Notes: Redact POC (Swanton data sharing)
 
 > Keep this file current. Update it at the end of every working session (status, decisions, open items).
-> Last updated: 22 Dec 2026.
+> Last updated: 23 Dec 2026 (end of day).
 > **Never put secrets in here** (client secret, tokens, passwords). IDs are fine.
+
+## RESUME HERE - state at end of 23 Dec 2026 (read this first)
+
+**One-line status:** the Enterprise pilot is deployed in Azure (resource group
+`rg-redact-enterprise-pilot`, UK South, dev subscription) and the worker code is
+published, but EVERYTHING IS SWITCHED OFF. No Enterprise file has ever been
+processed. The Redaction Initiation launcher is written and pushed to GitHub
+(`9a0c493`, branch `enterprizeMethod_1`) but is NOT deployed.
+
+### Switch state (checked in Azure at end of day)
+
+| Item | State |
+|---|---|
+| Worker queue trigger `enterprise_work` on `func-redent-work-5yrpld` | OFF (`ENTERPRISE_WORKER_ENABLED=false`) |
+| Sweeper timer `enterprise_sweeper` (same app) | OFF (`ENTERPRISE_SWEEPER_ENABLED=false`) |
+| Launcher timer `enterprise_launcher` | NOT DEPLOYED (exists in code only; also off unless `ENTERPRISE_LAUNCHER_ENABLED` is "true") |
+| Coordinator `func-redent-coord-5yrpld` | Published, `admissions` returns 503 (not wired); no timers |
+| Enterprise in the POC Function (`RedactIT`, resource group `Demos`) | Blocked in code; Enterprise items are never claimed there |
+| **Existing POC Function `RedactIT`** | **`REDACT_PROCESSING_ENABLED=true` (unchanged by us, left as found).** Its minute timer only acts when someone sets Start Test = Yes on Redaction Initiation. Set it to false if you want it fully quiet. |
+
+Nothing in the Enterprise resource group can start work by itself. Before
+re-enabling anything, make sure the Redaction Initiation item has Start Test = No.
+
+### What is done
+- Enterprise library, worker, sweeper, coordinator scaffold and launcher all built
+  with local fictional-data tests (worker app 55, POC 1211 OK/40 skipped,
+  Function 23, coordinator 64).
+- Azure: resource group, two Flex apps, two storage accounts, jobs table, queue,
+  containers, App Insights, managed identities and roles (Bicep deployments
+  `redent-pilot-01` and `-02`).
+- Worker published with dev SharePoint settings (managed identity,
+  `dynamic_destinations` false). `APRYSE_LICENSE_KEY` and `AZURE_OPENAI_API_KEY` set
+  on the worker app from the local `.env`.
+- Worker identity `id-redent-work-5yrpld` has Graph `Sites.Selected` plus `write`
+  on the CentralStorage site (granted via Graph Explorer, 201 Created).
+
+### Decided
+- Redaction Initiation (Start Test, Processing Mode, Batch Size) is the ONLY
+  trigger, polled every minute, same as the POC. Sequential and Parallel stay in the
+  POC Function and must not change. Enterprise is a third Processing Mode.
+- New resource group; separate Enterprise storage; frozen rules/lists per run.
+- Same dev site for now; client portability = swap the settings JSON per site.
+- AI key from `.env` for now; managed identity is on the backlog.
+
+### Next steps, in order
+1. **Bicep for the launcher (review only first).** Add a launcher identity
+   (recommended, separate from the worker) and roles: Table Data Contributor on
+   `enterprisejobs`, Queue Data Message Sender on `enterprise-work`, Blob Data
+   Contributor on `enterprise-snapshots` and `enterprise-coordination`; app settings
+   `EnterpriseLauncher*` (Storage, Queue, Snapshots, Coordination, each with
+   `__credential=managedidentity` and `__clientId`) as listed in
+   `Redact Enterprise Worker\README.txt`. Run what-if, get approval, deploy.
+2. **Graph for the launcher:** grant its identity `Sites.Selected` and site `write`
+   (Graph needs write on the Initiation list item). Same method as the worker:
+   `az rest` for the app role, Graph Explorer POST `/sites/{id}/permissions` for the
+   site. Site ID: `f6gdcllf0r.sharepoint.com,133dcfc5-49b1-4c5c-8667-069dd7e8e640,e4a505be-6bf2-4ab0-afa8-fcaec5386489`.
+   Graph Explorer needs delegated `Sites.FullControl.All` consented (it was).
+3. **Add the Enterprise choice** to the Processing Mode column on the Redaction
+   Initiation list (the code accepts an optional "Enterprise" choice).
+4. **Publish** the worker with the launcher (rebuild with the worker-only settings
+   copy: `Redact Enterprise Worker\build_deployment.py <dest> --settings <json>`,
+   zip with `Compress-Archive -Path "$dir\*"`, deploy with
+   `az functionapp deployment source config-zip -g rg-redact-enterprise-pilot -n func-redent-work-5yrpld --src <zip> --build-remote true`).
+   The `--settings` file must have `dynamic_destinations` false and no secrets. Build
+   output and zips go in `%TEMP%`, never into git.
+5. **First test, 100 files from the 16 Dec data**, with the user watching: set
+   `ENTERPRISE_WORKER_ENABLED=true` and `ENTERPRISE_LAUNCHER_ENABLED=true`, set
+   `ENTERPRISE_SWEEPER_ENABLED` and its run id only when needed, then set the
+   Initiation item (Enterprise, Batch Size 100, Start Test Yes). This is also the
+   first real test of `apryse-sdk` on Flex Linux; if it fails, consider Premium.
+   Afterwards switch all flags back to false.
+6. Then phased batches 500, 1k, 5k-20k, 30k-100k, 200k-500k using the batch gate and
+   cost report (needs the user's storage redundancy/hosting inputs and thresholds).
+
+### Known gaps and risks to remember
+- Launcher: existing working copies are not skipped at discovery (the worker settles
+  them as "existing"); a crash between claim and marker leaves the Initiation item In
+  Process and needs operator reconcile; the run lease stays held until an operator
+  releases it, which blocks POC batches meanwhile.
+- No reconciliation entry point, so quarantined jobs stay blocked.
+- Verifier, readers and `cloud_lock` packaging for the worker not fully verified.
+- Coordinator route not wired to the run registry or operator role; Easy Auth and
+  alerts not set up; replay cache is per instance.
+- Message visibility renewal on long items and clock skew are unmeasured; the
+  `existing_copies` rebuild every 30 minutes is heavy at 500k files.
+- No independent review of the Finding 1 fix.
+- Costs are usage-billed and unmeasured; idle cost expected very small.
+- Backlog: AI key to managed identity; Exchange RBAC only if mailbox processing is
+  needed; remove Graph Explorer's delegated `Sites.FullControl.All` consent after
+  use; dynamic destinations for multiple workers.
+
+### Environment tips
+- Python 3.15 only. Test deps in the session files folder (`deps`, `deps_func`,
+  `deps_blob`); set `PYTHONPATH`, `PYTHONDONTWRITEBYTECODE=1`, run
+  `python -B -m unittest discover -p "test_*.py"` in each app folder.
+- Azure CLI is signed in as `brent@f6gdcllf0r.onmicrosoft.com`, subscription
+  `661109cf-f64c-476a-92b6-b66a70762b91`, tenant `af39d455-bfe2-4a3e-9bd5-267e0a12cfaf`.
+- Secrets (`Redact POC\.env`: client secret, AI key, Apryse key) must never be printed
+  or committed. Make no cloud change, commit or push without explicit approval.
+
+---
 
 ## Start here tomorrow - 23 Dec 2026
 
