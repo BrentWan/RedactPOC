@@ -9,7 +9,8 @@ from unittest import mock
 import build_deployment
 from build_deployment import PROJECT, PROJECT_FILES, POC, POC_MODULES, build
 
-ENTRY = ("worker_handler", "worker_runtime", "worker_settings", "function_app")
+ENTRY = ("worker_handler", "worker_runtime", "worker_settings", "function_app",
+         "launcher_handler", "launcher_runtime", "launcher_settings", "launcher_sources")
 
 
 def local_imports(path, known):
@@ -59,7 +60,7 @@ class BuildDeploymentTests(unittest.TestCase):
                     wanted.add(dependency)
                     todo.append(dependency)
         self.assertEqual(wanted, {name[:-3] for name in POC_MODULES})
-        for name in ("cloud_lock", "enterprise_verifier", "enterprise_readers"):
+        for name in ("enterprise_verifier", "enterprise_readers"):
             self.assertNotIn(f"{name}.py", POC_MODULES)  # not imported by the worker; keep the package minimal
 
     def test_requirements_use_the_apryse_index_without_a_key(self):
@@ -67,7 +68,8 @@ class BuildDeploymentTests(unittest.TestCase):
         self.assertEqual(lines[0], "--extra-index-url=https://pypi.apryse.com")
         for line in lines:
             self.assertIsNone(re.search(r"://[^/@\s]+@|token|password|key=", line, re.IGNORECASE), line)
-        for package in ("azure-functions", "azure-identity", "azure-storage-blob", "azure-data-tables", "apryse-sdk"):
+        for package in ("azure-functions", "azure-identity", "azure-storage-blob", "azure-storage-queue",
+                        "azure-data-tables", "apryse-sdk"):
             self.assertTrue(any(line.startswith(package) for line in lines), package)
 
     def test_shipped_text_files_contain_no_secret_values(self):

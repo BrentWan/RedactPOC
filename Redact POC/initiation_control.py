@@ -136,8 +136,11 @@ class InitiationControl:
             raise ResetError("The initiation item has an invalid control value")
         return item["eTag"], values, fields.get(self.mode_field), fields
 
-    def claim(self, *, supports_test_controls=False, resume_retry=False):
+    def claim(self, *, supports_test_controls=False, resume_retry=False, allow_enterprise=False):
         """Claim a request; configured controls require a supporting runner.
+
+        allow_enterprise is the Enterprise launcher's opt-in: it claims ONLY an Enterprise test (any other
+        item state returns None untouched) and never a reset or retry. Without it Enterprise stays blocked.
 
         For configured tests the returned dict includes immutable int/bool snapshots.
         Deferral retains list values; a later claim takes a fresh snapshot.
@@ -147,6 +150,9 @@ class InitiationControl:
             raise ResetError("The initiation list must contain exactly one control item")
         item_id = items[0]["id"]
         etag, values, mode, fields = self._read(item_id)
+        enterprise = isinstance(mode, str) and mode.casefold() == "enterprise"
+        if allow_enterprise and (not enterprise or values["reset"] != "No"):
+            return None
         retry_columns = [column for column in self.graph.pages(self.base + "/columns")
                          if column.get("displayName") == self.retry_display]
         retry_value = (fields.get(retry_columns[0].get("name"))
@@ -175,9 +181,12 @@ class InitiationControl:
         action = requested[0] if requested else "test"
         if resuming and (values["reset"] != "No" or values["test"] not in {"No", "In Process"}):
             raise ControlRequestBlocked("Retry continuation conflicts with another request")
-        if action == "test" and isinstance(mode, str) and mode.casefold() == "enterprise":
+        if action == "test" and enterprise and not allow_enterprise:
             raise ControlRequestBlocked("Enterprise processing is not available yet; no items were processed")
-        if action == "test" and (not isinstance(mode, str) or mode not in {"Sequential", "Parallel"}):
+        if allow_enterprise and (retry_requested or action != "test"):
+            raise ControlRequestBlocked("Enterprise runs do not support retry or reset requests")
+        if action == "test" and not enterprise and (not isinstance(mode, str)
+                                                    or mode not in {"Sequential", "Parallel"}):
             raise ControlRequestBlocked("Processing Mode must be set to Sequential or Parallel")
         controls = self._test_controls(fields, allow_retry_in_process=resuming) if action == "test" else None
         if controls is not None and supports_test_controls is not True:
@@ -221,23 +230,29 @@ class InitiationControl:
         claim = {"item_id": item_id, "etag": claimed_etag, "action": action}
         if action == "test":
             claim["mode"] = mode
+            if enterprise:
+                claim["enterprise"] = True
             if controls is not None:
                 claim["batch_size"], claim["retry_uncertain"] = controls
         return claim
 
-    def finish(self, claim):
-        self._end_claim(claim, "No")
+    def finish(self, claim, *, allow_enterprise=False):
+        self._end_claim(claim, "No", allow_enterprise)
 
-    def defer_test(self, claim):
+    def defer_test(self, claim, *, allow_enterprise=False):
         if claim.get("action") != "test":
             raise ResetError("Only a test run can be deferred")
-        self._end_claim(claim, "Yes")
+        self._end_claim(claim, "Yes", allow_enterprise)
 
-    def _end_claim(self, claim, next_value):
+    def _end_claim(self, claim, next_value, allow_enterprise=False):
         item_id = claim["item_id"]
         action = claim.get("action")
         if action not in self.fields:
             raise ResetError("The claimed initiation action is invalid")
+        enterprise = claim.get("enterprise") is True
+        if enterprise != (allow_enterprise is True) or (
+                enterprise and (action != "test" or claim.get("retry_uncertain") is True)):
+            raise ResetError("The claim cannot be ended by this runner; reconcile it")
         etag, values, mode, fields = self._read(item_id)
         if action == "test" and claim.get("retry_uncertain") is True:
             start_claimed = claim.get("retry_start_test")
@@ -268,7 +283,8 @@ class InitiationControl:
         if (etag != claim["etag"] or values[action] != "In Process"
                 or any(value != "No" for key, value in values.items() if key != action)
                 or (action == "test" and (not isinstance(mode, str)
-                                          or mode not in {"Sequential", "Parallel"}
+                                          or (mode not in {"Sequential", "Parallel"}
+                                              and not (enterprise and mode.casefold() == "enterprise"))
                                           or mode != claim.get("mode")))):
             raise ResetError("The initiation item changed during the test run; reconcile it")
         if action == "test":

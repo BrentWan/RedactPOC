@@ -12,11 +12,16 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parent
 POC = PROJECT.parent / "Redact POC"
 POC_MODULES = (
-    "audit_log.py", "connected_sources.py", "copy_working_item.py", "enterprise_audit_create.py",
+    "audit_log.py", "cloud_lock.py", "connected_sources.py", "copy_working_item.py",
+    "destination_libraries.py", "enterprise_audit_create.py", "enterprise_audit_delta.py",
+    "enterprise_audit_delta_reader.py", "enterprise_completion.py", "enterprise_discovery.py",
     "enterprise_heartbeat.py", "enterprise_identity.py", "enterprise_lease_probe.py",
-    "enterprise_processors.py", "enterprise_storage.py", "enterprise_sweeper.py", "enterprise_worker.py",
+    "enterprise_lifecycle_adapters.py", "enterprise_monitoring.py",
+    "enterprise_processors.py", "enterprise_run_coordinator.py", "enterprise_storage.py",
+    "enterprise_sweeper.py", "enterprise_worker.py",
     "enterprise_write_guard.py", "estimate_ai_cost.py", "evaluate_staged_document.py",
-    "excel_link_assessment.py", "extract_content.py", "http_retry.py", "pdf_document.py",
+    "excel_link_assessment.py", "extract_content.py", "http_retry.py", "initiation_control.py",
+    "pdf_document.py",
     "powerpoint_document.py", "prepare_redacted_document.py", "process_ai_document.py",
     "queue_ai_document.py", "redact_email.py", "redact_working_copy.py", "reset_poc.py",
     "route_held_document.py", "rules_engine.py", "run_document.py", "run_email.py", "run_poc.py",
@@ -25,6 +30,7 @@ POC_MODULES = (
     "word_shapes.py", "working_inventory.py", "working_metadata.py",
 )
 PROJECT_FILES = ("function_app.py", "worker_handler.py", "worker_runtime.py", "worker_settings.py",
+                 "launcher_handler.py", "launcher_runtime.py", "launcher_settings.py", "launcher_sources.py",
                  "host.json", "requirements.txt")
 SETTINGS_NAME = "sharepoint-settings.json"
 

@@ -34,3 +34,43 @@ Build
 
 Tests (fictional data, no network)
   python -B -m unittest discover -p "test_*.py"
+
+
+ENTERPRISE LAUNCHER (timer "enterprise_launcher", every minute)
+----------------------------------------------------------------
+Starts Enterprise runs the way the POC starts its own: set the SharePoint
+"Redaction Initiation" item to Start Test = Yes, Processing Mode = Enterprise
+(optional Batch Size). DISABLED unless ENTERPRISE_LAUNCHER_ENABLED is exactly
+"true". The POC timer still blocks Enterprise; only the launcher opts in
+(InitiationControl.claim(allow_enterprise=True)). Retry Uncertain and Reset stay POC-only.
+
+Flow: claim (item -> In Process) -> freeze snapshot -> write enterprise run
+marker (processing.lock metadata enterprise_run_id; the lease is retained by
+design) -> each tick discovers up to ENTERPRISE_LAUNCHER_MAX_PAGES (default 1,
+max 100) pages from the checkpoint, staging jobs and queueing work -> when
+discovery completes the item is set back to No. An active marker blocks any new
+claim. Documents are discovered always; mail only if
+ENTERPRISE_LAUNCHER_EMAIL_ENABLED is exactly "true". Batch Size caps discovered items.
+dynamic_destinations true and rule-selected libraries are refused.
+
+Settings (managed identity only): EnterpriseLauncherStorage__tableServiceUri,
+EnterpriseLauncherQueue__queueServiceUri, EnterpriseLauncherSnapshots__blobServiceUri,
+EnterpriseLauncherCoordination__blobServiceUri (each with __credential=managedidentity
+and __clientId), ENTERPRISE_JOBS_TABLE_NAME, ENTERPRISE_WORK_QUEUE_NAME,
+ENTERPRISE_SNAPSHOT_CONTAINER_NAME, optional ENTERPRISE_COORDINATION_CONTAINER
+(redactit-coordination) and ENTERPRISE_COORDINATION_BLOB (processing.lock).
+Ship sharepoint-settings.json as for the worker.
+
+Extra access the launcher needs (run it under its own identity if possible):
+ - Table Data Contributor on enterprisejobs (add/update rows and checkpoints)
+ - Queue Data Message Sender on enterprise-work
+ - Blob Data Contributor on the snapshots container and on the coordination
+   container (create container, write blob metadata, lease)
+ - SharePoint Graph read on the site/library, plus write on the Redaction
+   Initiation list item (claim/finish)
+ - Mailbox read, only if mail discovery is enabled
+
+Known gaps: existing working copies are not skipped at discovery (the worker
+settles them as "existing"); a crash between claim and marker leaves the item In
+Process for an operator to reconcile; the marker/lease persists until an
+operator releases it and blocks POC batches meanwhile.

@@ -40,6 +40,43 @@ still returns 503; Enterprise is not ready to run or deploy.
   sweeper wrapping the Enterprise library; fail-closed; 26 tests pass.
   Coordination marker is read-only blob metadata in the new Enterprise storage
   (design decision: keep separate from POC storage).
+- **Worker code published, 23 Dec 2026 (afternoon):** zip built from
+  `Redact Enterprise Worker\build_deployment.py` (46 files, no SharePoint settings,
+  so it fails closed) and deployed to `func-redent-work-5yrpld` with remote build
+  (`config-zip --build-remote true`); both `enterprise_work` and
+  `enterprise_sweeper` registered. Apryse index `pypi.apryse.com` is open (no
+  build key). `APRYSE_LICENSE_KEY` set on the worker app from the local `.env`
+  (value never recorded). Worker/sweeper still DISABLED. Apryse runtime import on
+  Flex Linux not yet exercised (needs a processing run). Coordinator not
+  published; AI key, SharePoint settings and sweeper run id not set.
+- **Published + permissions, 23 Dec 2026 (evening):** worker re-published with
+  the dev `sharepoint-settings.json` (managed_identity auth, no secrets); coordinator
+  published (`admissions` registered, still 503). `AZURE_OPENAI_API_KEY` set on the
+  worker from local `.env` (value not recorded). Worker identity
+  `id-redent-work-5yrpld` granted Graph `Sites.Selected` (app role, via az rest) and
+  `write` on the CentralStorage site (via Graph Explorer, 201 Created).
+  Portability: one SharePoint settings JSON per client (tenant, site, list/library
+  URLs); swap it per deployment.
+- **Backlog:** move the AI key to managed identity (OpenAI RBAC role); Exchange
+  RBAC for the mailbox only when mailbox processing is enabled; remove Graph
+  Explorer's delegated `Sites.FullControl.All` consent after use.
+- **Resolved (user chose option A):** worker re-published with a worker-only
+  settings copy where `dynamic_destinations` is false (POC settings file
+  unchanged). Worker is still DISABLED.
+- **Launcher built locally, NOT deployed (23 Dec):** user confirmed Redaction
+  Initiation is the trigger, polled every minute like the POC. New timer
+  `enterprise_launcher` in `Redact Enterprise Worker\` (off unless
+  `ENTERPRISE_LAUNCHER_ENABLED` is "true"). `initiation_control.py` gained an
+  opt-in `allow_enterprise`; the POC timer still blocks Enterprise. Each tick
+  claims the item, freezes the snapshot, sets the run marker and discovers a
+  bounded page count, then resets the item to No. Sequential and Parallel
+  unchanged (POC 1211 OK/40 skipped, worker 55, function 23, coordinator 64).
+  Still needed before use: launcher identity, roles (jobs table contributor,
+  queue sender, blob contributor on snapshots and coordination, Graph read and
+  Initiation write) and `EnterpriseLauncher*` settings in Bicep (see worker
+  README); real SharePoint test. Gaps: existing working copies not skipped at
+  discovery; a crash between claim and marker needs operator reconcile; the
+  run lease blocks POC batches until an operator releases it.
 - **Not yet done:** publish code to both apps (needs the Apryse index key at
   build time; first real test of `apryse-sdk` on Flex Linux); set
   `APRYSE_LICENSE_KEY`, AI key and sweeper run id (post-deploy, no secrets in

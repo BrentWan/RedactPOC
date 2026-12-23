@@ -412,6 +412,63 @@ class InitiationControlTests(unittest.TestCase):
                         control.finish(claim)
                         self.assertEqual(graph.value, "No")
 
+    def enterprise_graph(self, **kwargs):
+        graph = FakeGraph(mode="Enterprise", **kwargs)
+        graph.mode_choices.append("Enterprise")
+        return graph
+
+    def test_enterprise_opt_in_claims_only_an_enterprise_test_and_ends_only_with_the_opt_in(self):
+        graph = self.enterprise_graph()
+        control = InitiationControl(graph, SETTINGS)
+        claim = control.claim(allow_enterprise=True)
+        self.assertEqual((claim["mode"], claim["enterprise"], graph.value), ("Enterprise", True, "In Process"))
+        with self.assertRaisesRegex(ResetError, "cannot be ended"):
+            control.finish(claim)
+        with self.assertRaisesRegex(ResetError, "cannot be ended"):
+            control.defer_test(claim)
+        self.assertEqual(graph.value, "In Process")
+        control.finish(claim, allow_enterprise=True)
+        self.assertEqual(graph.value, "No")
+        self.assertIsNone(control.claim(allow_enterprise=True))
+
+    def test_enterprise_opt_in_leaves_other_modes_resets_and_in_process_items_alone(self):
+        for graph in (FakeGraph(mode="Sequential"), FakeGraph(mode="Parallel"),
+                      self.enterprise_graph(reset="Yes"), self.enterprise_graph(value="In Process"),
+                      self.enterprise_graph(value="No")):
+            self.assertIsNone(InitiationControl(graph, SETTINGS).claim(allow_enterprise=True))
+            self.assertEqual(graph.patches, [])
+
+    def test_normal_claims_cannot_be_ended_as_enterprise_and_deferral_works_for_the_launcher(self):
+        graph = FakeGraph()
+        control = InitiationControl(graph, SETTINGS)
+        claim = control.claim()
+        with self.assertRaisesRegex(ResetError, "cannot be ended"):
+            control.finish(claim, allow_enterprise=True)
+        graph = self.enterprise_graph()
+        control = InitiationControl(graph, SETTINGS)
+        claim = control.claim(allow_enterprise=True)
+        control.defer_test(claim, allow_enterprise=True)
+        self.assertEqual(graph.value, "Yes")
+
+    def test_enterprise_opt_in_honours_batch_size_and_rejects_retry(self):
+        graph = self.configured_graph(7)
+        graph.mode = "Enterprise"
+        graph.mode_choices.append("Enterprise")
+        claim = InitiationControl(graph, SETTINGS).claim(supports_test_controls=True, allow_enterprise=True)
+        self.assertEqual((claim["batch_size"], claim["retry_uncertain"]), (7, False))
+        retry = self.configured_graph(7, "Yes")
+        retry.mode = "Enterprise"
+        retry.mode_choices.append("Enterprise")
+        with self.assertRaisesRegex(ControlRequestBlocked, "retry or reset"):
+            InitiationControl(retry, SETTINGS).claim(supports_test_controls=True, allow_enterprise=True)
+        self.assertEqual(retry.patches, [])
+        unsupported = self.configured_graph(7)
+        unsupported.mode = "Enterprise"
+        unsupported.mode_choices.append("Enterprise")
+        with self.assertRaisesRegex(ControlRequestBlocked, "runner"):
+            InitiationControl(unsupported, SETTINGS).claim(allow_enterprise=True)
+        self.assertEqual(unsupported.patches, [])
+
     def test_missing_or_invalid_mode_blocks_test_without_claiming(self):
         for mode in (None, "", "parallel", ["Parallel"]):
             with self.subTest(mode=mode):
