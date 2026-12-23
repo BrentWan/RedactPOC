@@ -112,7 +112,8 @@ class AuditDeltaReaderTests(unittest.TestCase):
             with self.assertRaises(AuditError):
                 simulation.apply(self.reader.pages(self.initial), expected_revision=0)
             self.assertEqual(simulation.position(), (self.initial, 0))
-            self.assertEqual(simulation.summary()["email_issues"], {})
+            with self.assertRaisesRegex(AuditError, "initial enumeration"):
+                simulation.summary()
 
     def test_expired_reader_checkpoint_can_be_rebuilt_in_synthetic_store(self):
         with tempfile.TemporaryDirectory() as directory:

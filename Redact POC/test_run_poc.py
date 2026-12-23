@@ -177,6 +177,32 @@ class PocTests(unittest.TestCase):
                 lambda: None)
         self.assertEqual(send.call_count, 3)
 
+    def test_person_recheck_does_not_override_unreadable_su(self):
+        settings = {"ai": {"api_key_env_var": "POC_TEST_KEY", "deployment": "test",
+                           "responses_endpoint": "https://example.invalid"}}
+        first = {**EMPTY_EXISTING, "medical": False, "people": [], "people_complete": False,
+                 "subject_status": "other", "primary_subject": None,
+                 "person_uncertainties": [
+                     {"mention": "SU", "possible_reference_person": None, "reason": "ambiguous_reference"},
+                     {"mention": "Other Person", "possible_reference_person": None, "reason": "possible_alias"}]}
+        unresolved = {"people_complete": False, "person_uncertainties": [{
+            "mention": "SU", "possible_reference_person": None, "reason": "unreadable_content"}],
+            "person_recheck": {"SU": "uncertain", "Other Person": "not_reference_person"},
+            "ai_confidence": 70}
+        def encoded(body):
+            return io.BytesIO(json.dumps({"status": "completed", "output": [{"content": [{
+                "type": "output_text", "text": json.dumps(body)}]}]}).encode())
+
+        with patch.dict("os.environ", {"POC_TEST_KEY": "test"}), \
+             patch("urllib.request.urlopen", side_effect=[
+                 encoded(model_response_facts(first)), encoded(unresolved)]) as send, \
+             self.assertRaises(run_poc.PersonMatchError):
+            run_poc.recheck_person_matches(
+                lambda candidates: run_poc.classify(
+                    settings, [RULES[3]], LISTS, "The SU and Other Person attended.",
+                    recheck_people=candidates), lambda: None)
+        self.assertEqual(send.call_count, 2)
+
     def test_identity_retry_preserves_existing_assessment_without_reclassifying_it(self):
         settings = {"ai": {"api_key_env_var": "POC_TEST_KEY", "deployment": "test",
                            "responses_endpoint": "https://example.invalid"}}
@@ -299,6 +325,97 @@ class PocTests(unittest.TestCase):
             {"mention": None, "possible_reference_person": None, "reason": "unreadable_content"}]}
         self.assertEqual(run_poc.take_person_uncertainties(unknown, "Text", {"jane example"})[0]["reason"],
                          "unreadable_content")
+
+    def test_unlinked_person_references_receive_contextual_recheck(self):
+        settings = {"ai": {"api_key_env_var": "POC_TEST_KEY", "deployment": "test",
+                           "responses_endpoint": "https://example.invalid"}}
+        facts = {**EMPTY_EXISTING, "medical": False, "people": [], "people_complete": False,
+                 "subject_status": "other", "primary_subject": None,
+                 "person_uncertainties": [{"mention": "SU", "possible_reference_person": None,
+                                           "reason": "ambiguous_reference"}]}
+
+        def encoded(body):
+            return io.BytesIO(json.dumps({"status": "completed", "output": [{"content": [{
+                "type": "output_text", "text": json.dumps(model_response_facts(body))}]}]}).encode())
+
+        for mention in ("SU", "TU", "the user", "Other Person"):
+            initial = {**facts, "person_uncertainties": [{
+                "mention": mention, "possible_reference_person": None, "reason": "ambiguous_reference"}]}
+            candidates = [] if mention == "the user" else [mention]
+            resolution = {"people_complete": True, "person_uncertainties": [],
+                          "person_recheck": {name: "not_reference_person" for name in candidates},
+                          "ai_confidence": 80}
+            with self.subTest(mention=mention), patch.dict("os.environ", {"POC_TEST_KEY": "test"}), \
+                 patch("urllib.request.urlopen", side_effect=[encoded(initial), encoded(resolution)]) as send:
+                result = run_poc.recheck_person_matches(
+                    lambda names: run_poc.classify(settings, [RULES[3]], LISTS,
+                                                   f"{mention} requested assistance.", recheck_people=names),
+                    lambda: None)
+                self.assertEqual(run_poc.decide_content([RULES[3]], LISTS, result)[0], "ready")
+                self.assertIn("rechecked against document context", result["person_recheck_note"])
+                self.assertEqual(send.call_count, 2)
+
+        for detail, text, lists in (
+                ({**facts["person_uncertainties"][0], "possible_reference_person": "jane example"},
+                 "The SU requested assistance.", LISTS),
+                ({**facts["person_uncertainties"][0], "reason": "unreadable_content"},
+                 "The SU requested assistance.", LISTS),
+                ({**facts["person_uncertainties"][0], "reason": "conflicting_context"},
+                 "The SU requested assistance.", LISTS),
+                (facts["person_uncertainties"][0], "A different person requested assistance.", LISTS),
+                (facts["person_uncertainties"][0], "SU requested assistance.",
+                 {**LISTS, "former staff list": {"su"}})):
+            with self.subTest(detail=detail, text=text), \
+                 patch.dict("os.environ", {"POC_TEST_KEY": "test"}), \
+                 patch("urllib.request.urlopen", return_value=encoded(
+                     {**facts, "person_uncertainties": [detail]})), \
+                 self.assertRaises(run_poc.PocError):
+                run_poc.classify(settings, [RULES[3]], lists, text)
+
+    def test_text_rechecks_unidentified_possible_alias(self):
+        settings = {"ai": {"api_key_env_var": "POC_TEST_KEY", "deployment": "test",
+                           "responses_endpoint": "https://example.invalid"}}
+        initial = {**EMPTY_EXISTING, "medical": False, "people": [], "people_complete": False,
+                   "subject_status": "other", "primary_subject": None,
+                   "person_uncertainties": [{"mention": None, "possible_reference_person": "Jane Example",
+                                             "reason": "possible_alias"}]}
+        retry = {"people_complete": True, "person_uncertainties": [], "person_recheck": {},
+                 "unidentified_reference_checks": {"Jane Example": "no_supported_link"},
+                 "ai_confidence": 80}
+        def encoded(body):
+            return io.BytesIO(json.dumps({"status": "completed", "output": [{"content": [{
+                "type": "output_text", "text": json.dumps(body)}]}]}).encode())
+        with patch.dict("os.environ", {"POC_TEST_KEY": "test"}), \
+             patch("urllib.request.urlopen", side_effect=[encoded(model_response_facts(initial)),
+                                                         encoded(retry)]) as send:
+            facts = run_poc.recheck_person_matches(
+                lambda candidates: run_poc.classify(settings, [RULES[3]], LISTS,
+                                                     "A user requested support.",
+                                                     recheck_people=candidates), lambda: None)
+        self.assertEqual(run_poc.decide_content([RULES[3]], LISTS, facts)[0], "ready")
+        self.assertEqual(send.call_count, 2)
+
+    def test_unlinked_su_recheck_preserves_an_explicit_listed_person_match(self):
+        settings = {"ai": {"api_key_env_var": "POC_TEST_KEY", "deployment": "test",
+                           "responses_endpoint": "https://example.invalid"}}
+        facts = {**EMPTY_EXISTING, "medical": False, "people": ["Jane Example"],
+                 "people_complete": False, "subject_status": "other", "primary_subject": None,
+                 "person_uncertainties": [{"mention": "SU", "possible_reference_person": None,
+                                           "reason": "possible_alias"}]}
+        resolution = {"people_complete": True, "person_uncertainties": [],
+                      "person_recheck": {"SU": "not_reference_person"}, "ai_confidence": 80}
+        def encoded(body):
+            return io.BytesIO(json.dumps({"status": "completed", "output": [{"content": [{
+                "type": "output_text", "text": json.dumps(body)}]}]}).encode())
+        with patch.dict("os.environ", {"POC_TEST_KEY": "test"}), \
+             patch("urllib.request.urlopen", side_effect=[encoded(model_response_facts(facts)),
+                                                         encoded(resolution)]):
+            result = run_poc.recheck_person_matches(
+                lambda names: run_poc.classify(settings, [RULES[3]], LISTS,
+                                               "Jane Example assisted the SU.", recheck_people=names),
+                lambda: None)
+        self.assertEqual(run_poc.decide_content([RULES[3]], LISTS, result)[:2],
+                         ("to_be_checked", ["jane example"]))
 
     def test_invalid_facts_report_specific_safe_reasons(self):
         valid = {"medical": False, "people": ["Jane Example"], "people_complete": True,
@@ -689,14 +806,20 @@ class PocTests(unittest.TestCase):
                     self.assertEqual(decision, outcome)
                     self.assertTrue(any("recheck" in entry for entry in trail))
                 self.assertEqual(retry, [True, True] if error else [True])
-        for subject in ("resident", "member of staff"):
-            role_text = f"A {subject} takes medicine."
+        for subject in ("resident", "member of staff", "the user", "SU", "TU"):
+            role_text = f"{subject} takes medicine."
             with self.subTest(generic_subject=subject), \
                  patch.dict("os.environ", {"POC_TEST_KEY": "test"}), \
                  patch("urllib.request.urlopen", return_value=response(subject, "not_associated")):
                 result = run_poc.recheck_medical_identity(
                     settings, [medical], LISTS, role_text, facts, on_retry=lambda: None)
                 self.assertEqual(run_poc.decide_content([medical], LISTS, result)[0], "ready")
+        with patch.dict("os.environ", {"POC_TEST_KEY": "test"}), \
+             patch("urllib.request.urlopen", return_value=response("user", "not_associated")), \
+             self.assertRaisesRegex(run_poc.PocError, "exactly matches a listed person"):
+            run_poc.recheck_medical_identity(
+                settings, [medical], {**LISTS, "existing staff list": {"user"}},
+                "user takes medicine.", facts, on_retry=lambda: None)
         with patch.dict("os.environ", {"POC_TEST_KEY": "test"}), \
              patch("urllib.request.urlopen",
                    side_effect=lambda *a, **k: response("resident", "not_associated")), \

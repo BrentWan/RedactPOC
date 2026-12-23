@@ -6,7 +6,11 @@ def has_redact_category(categories):
     return any(category.casefold().startswith("redact") for category in categories)
 
 
-def documents(graph, library, columns):
+def documents(graph, library, columns, *, retry_ids=None):
+    if retry_ids is not None and (not isinstance(retry_ids, (set, frozenset))
+                                  or any(type(value) is not int or not 1 <= value <= 2 ** 53
+                                         for value in retry_ids)):
+        raise ResetError("Retry source IDs must be a set of positive Main Server IDs")
     drive = quote(library["drive_id"])
     folders = [("root", ())]
     seen = set()
@@ -39,16 +43,26 @@ def documents(graph, library, columns):
                 status = fields.get(columns["redaction_processed"])
                 if status not in {"not yet", "No", "Yes"}:
                     raise ResetError(f"A Main Server document has an unsupported processing status: {status!r}")
-                if status == "not yet":
+                if status == ("not yet" if retry_ids is None else "No"):
+                    raw_id = entry["id"]
+                    if retry_ids is not None and (
+                            isinstance(raw_id, bool) or not isinstance(raw_id, (str, int))
+                            or (isinstance(raw_id, str)
+                                and (not raw_id.isascii() or not raw_id.isdecimal()))):
+                        raise ResetError("A Main Server document has an invalid list item ID")
                     try:
-                        source_id = int(entry["id"])
+                        source_id = int(raw_id)
                     except (TypeError, ValueError) as error:
                         raise ResetError("A Main Server document has an invalid list item ID") from error
                     if source_id < 1:
                         raise ResetError("A Main Server document has an invalid list item ID")
-                    yield {"drive_item_id": item_id, "list_item_id": source_id,
-                           "name": name, "folders": ancestors, "content_etag": item["eTag"],
-                           "list_etag": entry["eTag"]}
+                    if retry_ids is None or source_id in retry_ids:
+                        source = {"drive_item_id": item_id, "list_item_id": source_id,
+                                  "name": name, "folders": ancestors, "content_etag": item["eTag"],
+                                  "list_etag": entry["eTag"]}
+                        if retry_ids is not None:
+                            source["expected_status"] = "No"
+                        yield source
             else:
                 raise ResetError("Main Server contains an unsupported item")
 

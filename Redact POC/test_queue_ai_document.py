@@ -7,7 +7,8 @@ from openpyxl import Workbook
 from queue_ai_document import queue_ai_document
 from reset_poc import ResetError
 from test_run_poc import LISTS, RULES
-from test_stage_documents import COLUMNS, LIBRARIES as BASE_LIBRARIES, SOURCE as BASE_SOURCE, FakeAudit, FakeGraph
+from test_stage_documents import (COLUMNS, LIBRARIES as BASE_LIBRARIES, SOURCE as BASE_SOURCE,
+                                  FakeAudit, FakeGraph, assert_source_note)
 from test_word_image_assessment import word_with_image
 from test_word_cid_image import word_with_cid_link
 from test_excel_image_assessment import workbook_with_image
@@ -135,6 +136,8 @@ class QueueTests(unittest.TestCase):
         self.assertIn("Staff", result["reason"])
         self.notes.assert_called_once()
         self.mark_stopped.assert_called_once()
+        self.assertEqual(self.mark_stopped.call_args.kwargs,
+                         {"reference": STAGED["run_reference"], "outcome": "Stopped"})
         self.assertEqual(self.audit.finished[0][1], "Stopped")
         folders.assert_not_called()
         copy.assert_not_called()
@@ -284,7 +287,8 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(result["status"], "stopped")
         self.assertEqual(working_fields["Notes"], result["reason"])
         self.assertEqual(self.graph.fields["Status"], "No")
-        self.assertEqual(self.graph.fields["Notes"], result["reason"])
+        assert_source_note(self, self.graph.fields["Notes"], STAGED["run_reference"],
+                           "Stopped", result["reason"])
         self.assertTrue(self.graph.fields["Date"])
         self.assertEqual(self.audit.finished, [("audit-id", "Stopped", result["reason"])])
         copy.assert_not_called()

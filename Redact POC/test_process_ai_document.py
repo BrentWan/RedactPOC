@@ -7,7 +7,8 @@ from reset_poc import ResetError
 from run_poc import PocError
 from test_estimate_ai_cost import SETTINGS as AI_SETTINGS
 from test_run_poc import LISTS, RULES
-from test_stage_documents import COLUMNS, LIBRARIES as BASE_LIBRARIES, SOURCE, FakeAudit, FakeGraph
+from test_stage_documents import (COLUMNS, LIBRARIES as BASE_LIBRARIES, SOURCE, FakeAudit, FakeGraph,
+                                  assert_source_note)
 from working_metadata import AI_QUEUE_NOTE
 
 
@@ -105,6 +106,7 @@ class ProcessAiTests(unittest.TestCase):
         for outcome, destination, status, audit_outcome in scenarios:
             with self.subTest(outcome=outcome):
                 self.setUp()
+                self.graph.fields["Notes"] = "Earlier attempt"
                 evaluation = {**RESULT, "outcome": outcome, "reason": "Rule decision"}
                 result, folder, copy = self.process(evaluation, destination)
                 self.assertEqual(result["status"], status)
@@ -115,7 +117,8 @@ class ProcessAiTests(unittest.TestCase):
                 deletes = [call for call in self.graph.calls if call[1] == "DELETE"]
                 self.assertEqual(deletes, [("/drives/queue-drive/items/queued", "DELETE", None, "queue-version")])
                 self.assertEqual(self.graph.fields["Status"], "No")
-                self.assertEqual(self.graph.fields["Notes"], "Rule decision")
+                assert_source_note(self, self.graph.fields["Notes"], QUEUED["run_reference"],
+                                   audit_outcome, "Rule decision")
                 self.assertTrue(self.graph.fields["Date"])
                 self.assertEqual(self.audit.finished, [("audit-id", audit_outcome, "Rule decision")])
 
@@ -163,11 +166,14 @@ class ProcessAiTests(unittest.TestCase):
                     self.save.assert_not_called()
 
     def test_unchanged_document_reaches_processed_when_labels_are_verified(self):
+        self.graph.fields["Notes"] = "Earlier attempt"
         result, _, copy = self.process({**RESULT, "outcome": "ready", "names_to_redact": []},
                                        destination_key="processed", label_policy={"required": False})
         self.assertEqual(result["status"], "success")
         copy.assert_called_once()
         self.assertEqual(self.graph.fields["Status"], "Yes")
+        assert_source_note(self, self.graph.fields["Notes"], QUEUED["run_reference"],
+                           "Success", result["reason"])
         self.assertEqual(self.audit.finished[0][1], "Success")
         self.prepare.assert_not_called()
         self.save.assert_not_called()

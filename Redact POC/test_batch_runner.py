@@ -6,11 +6,12 @@ from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
-from batch_runner import BATCH_START_BUDGET_SECONDS, run_batch
+from batch_runner import BATCH_START_BUDGET_SECONDS, _new_cohort, _read_cohort, run_batch
 from cloud_lock import CloudRunLock
 from initiation_control import ControlRequestBlocked
 from reset_poc import WORKING_LIBRARIES, ResetError
 from test_initiation_control import FakeGraph as ControlGraph, SETTINGS as CONTROL_SETTINGS
+from test_cloud_lock import MemoryCohort
 from test_run_poc import LISTS, RULES
 
 
@@ -26,6 +27,7 @@ class BatchTests(unittest.TestCase):
         self.graph = Mock()
         self.lock = MagicMock()
         self.lock.reset_boundary.return_value = None
+        self.lock.batch_state.return_value = None
         self.control = self.patch("InitiationControl").return_value
         self.control.claim.return_value = {"item_id": "1", "etag": "v2", "action": "test",
                                            "mode": "Sequential"}
@@ -55,6 +57,230 @@ class BatchTests(unittest.TestCase):
 
     def patch(self, name):
         return self.stack.enter_context(patch("batch_runner." + name))
+
+    def configure_batch(self, size, mode="Sequential"):
+        claim = self.control.claim.return_value
+        claim.update({"mode": mode, "batch_size": size, "retry_uncertain": False})
+        self.control.base = "/sites/site/lists/control"
+        state = {"value": None}
+
+        def begin(data):
+            state["value"] = {"data": data, "run_id": "a" * 32, "cursor": 0}
+            return dict(state["value"])
+
+        def advance(run_id, cursor):
+            self.assertEqual(state["value"]["run_id"], run_id)
+            state["value"]["cursor"] = cursor
+
+        def finish(run_id, cursor):
+            self.assertEqual((state["value"]["run_id"], state["value"]["cursor"]), (run_id, cursor))
+            state["value"] = None
+
+        self.lock.batch_state.side_effect = lambda: None if state["value"] is None else dict(state["value"])
+        self.lock.begin_batch.side_effect = begin
+        self.lock.advance_batch.side_effect = advance
+        self.lock.finish_batch.side_effect = finish
+        return state
+
+    def test_batch_size_counts_documents_and_emails_in_both_modes(self):
+        for mode, expected in (("Sequential", (3, 0)), ("Parallel", (2, 1))):
+            with self.subTest(mode=mode):
+                self.document.reset_mock()
+                self.email.reset_mock()
+                self.configure_batch(3, mode)
+                self.doc_sources.return_value = [
+                    {"list_item_id": i, "folders": ("Shared",)} for i in range(1, 5)]
+                self.email_sources.return_value = [
+                    {"message_id": f"message-{i}", "folders": ("Shared",)} for i in range(1, 5)]
+                self.assertEqual(run_batch(self.graph, SETTINGS, self.lock)["status"], "finished")
+                self.assertEqual((self.document.call_count, self.email.call_count), expected)
+
+    def test_sequential_deferral_resumes_original_cohort_without_count_reset(self):
+        state = self.configure_batch(3)
+        self.doc_sources.return_value = [
+            {"list_item_id": i, "folders": ("Shared",)} for i in range(1, 5)]
+        self.email_sources.return_value = []
+        with patch("batch_runner.time.monotonic", side_effect=[0, 1, BATCH_START_BUDGET_SECONDS]):
+            result = run_batch(self.graph, SETTINGS, self.lock)
+        self.assertEqual(result["status"], "deferred")
+        self.assertEqual(state["value"]["cursor"], 1)
+        self.doc_sources.return_value = [
+            {"list_item_id": i, "folders": ("Shared",)} for i in (99, 2, 3, 4)]
+        with patch("batch_runner.time.monotonic", return_value=0):
+            self.assertEqual(run_batch(self.graph, SETTINGS, self.lock)["status"], "finished")
+        attempted = [call.args[-2]["list_item_id"] for call in self.document.call_args_list]
+        self.assertEqual(attempted, [1, 2, 3])
+        self.assertIsNone(state["value"])
+
+    def test_parallel_deferral_waits_for_inflight_and_preserves_cohort(self):
+        state = self.configure_batch(5, "Parallel")
+        self.doc_sources.return_value = [
+            {"list_item_id": i, "folders": ("Shared",)} for i in range(1, 7)]
+        self.email_sources.return_value = []
+        with patch("batch_runner.time.monotonic", side_effect=[0, 1, 1, 1, 1] + [900] * 30):
+            result = run_batch(self.graph, SETTINGS, self.lock)
+        self.assertEqual(result["status"], "deferred")
+        self.assertEqual(state["value"]["cursor"], 4)
+        self.doc_sources.return_value = [
+            {"list_item_id": i, "folders": ("Shared",)} for i in (99, 5, 6)]
+        with patch("batch_runner.time.monotonic", return_value=0):
+            self.assertEqual(run_batch(self.graph, SETTINGS, self.lock)["status"], "finished")
+        self.assertEqual(sorted(call.args[-2]["list_item_id"] for call in self.document.call_args_list),
+                         [1, 2, 3, 4, 5])
+        self.assertIsNone(state["value"])
+
+    def test_changed_batch_controls_or_missing_selected_source_stop_resume(self):
+        for change in ("size", "missing"):
+            with self.subTest(change=change):
+                self.document.reset_mock()
+                state = self.configure_batch(2)
+                self.doc_sources.return_value = [
+                    {"list_item_id": i, "folders": ("Shared",)} for i in (1, 2)]
+                self.email_sources.return_value = []
+                with patch("batch_runner.time.monotonic", side_effect=[0, 1, 900]):
+                    run_batch(self.graph, SETTINGS, self.lock)
+                if change == "size":
+                    self.control.claim.return_value["batch_size"] = 3
+                else:
+                    self.doc_sources.return_value = []
+                with self.assertRaisesRegex(ResetError, "binding|eligible"):
+                    run_batch(self.graph, SETTINGS, self.lock)
+                self.assertEqual(self.document.call_count, 1)
+                self.assertEqual(state["value"]["cursor"], 1)
+
+    def test_50000_item_cohort_contains_at_most_the_shared_limit(self):
+        documents_found = [{"list_item_id": i} for i in range(1, 50001)]
+        emails_found = [{"message_id": f"message-{i}"} for i in range(50000)]
+        binding = {"site": "site", "control": "/control", "item": "1",
+                   "mode": "Parallel", "size": 50000, "retry": False}
+        data = _new_cohort(binding, documents_found, emails_found, {})
+        jobs = _read_cohort(data, binding)
+        self.assertEqual(len(jobs), 50000)
+        self.assertEqual(sum(kind == "document" for kind, _ in jobs), 25000)
+        self.assertEqual(len({(kind, identity) for kind, identity in jobs}), 50000)
+
+    def test_retry_cohort_in_both_modes_excludes_email_and_ignores_limit(self):
+        discover = self.patch("discover_uncertain_documents")
+        retry_document = self.patch("retry_document")
+        retry_document.return_value = {"status": "uncertain"}
+        discover.return_value = [{"list_item_id": i, "folders": ("Shared",)} for i in range(1, 5)]
+        self.existing.return_value = ({i: {"library": "uncertain"} for i in range(1, 5)}, {})
+        for mode in ("Sequential", "Parallel"):
+            with self.subTest(mode=mode):
+                retry_document.reset_mock()
+                self.configure_batch(1, mode)
+                self.control.claim.return_value["retry_uncertain"] = True
+                result = run_batch(self.graph, SETTINGS, self.lock)
+                self.assertEqual(result["status"], "finished")
+                self.assertEqual(result["counts"], {"document_uncertain": 4})
+                self.assertEqual(sorted(call.args[-3]["list_item_id"]
+                                        for call in retry_document.call_args_list), [1, 2, 3, 4])
+                self.assertTrue(all(call.args[-1] == "a" * 32 for call in retry_document.call_args_list))
+        self.doc_sources.assert_not_called()
+        self.email_sources.assert_not_called()
+        self.document.assert_not_called()
+        self.email.assert_not_called()
+
+    def test_retry_deferral_does_not_repeat_an_uncertain_attempt(self):
+        state = self.configure_batch(1)
+        self.control.claim.return_value["retry_uncertain"] = True
+        discover = self.patch("discover_uncertain_documents")
+        discover.return_value = [{"list_item_id": i, "folders": ("Shared",)} for i in (1, 2, 3)]
+        self.existing.return_value = ({i: {"library": "uncertain"} for i in (1, 2, 3)}, {})
+        retry_document = self.patch("retry_document")
+        retry_document.return_value = {"status": "uncertain"}
+        with patch("batch_runner.time.monotonic", side_effect=[0, 1, 900]):
+            self.assertEqual(run_batch(self.graph, SETTINGS, self.lock)["status"], "deferred")
+        self.assertEqual(state["value"]["cursor"], 1)
+        with patch("batch_runner.time.monotonic", return_value=0):
+            self.assertEqual(run_batch(self.graph, SETTINGS, self.lock)["status"], "finished")
+        self.assertEqual([call.args[-3]["list_item_id"] for call in retry_document.call_args_list], [1, 2, 3])
+        self.assertIsNone(state["value"])
+
+    def test_retry_cohort_rejects_email_and_includes_50000_documents(self):
+        binding = {"site": "site", "control": "/control", "item": "1",
+                   "mode": "Parallel", "size": 1, "retry": True}
+        data = _new_cohort(binding, [{"list_item_id": i} for i in range(1, 50001)], [EMAIL], {})
+        self.assertEqual(len(_read_cohort(data, binding)), 50000)
+        malformed = data.replace(b'["document",1]', b'["email","message"]', 1)
+        with self.assertRaisesRegex(ResetError, "identity"):
+            _read_cohort(malformed, binding)
+
+    def test_configured_sharepoint_control_resumes_with_durable_blob_checkpoint(self):
+        from initiation_control import InitiationControl
+
+        control_graph = ControlGraph(mode="Sequential")
+        control_graph.extra_columns = [
+            {"name": "BatchSize", "displayName": "Batch Size", "number": {}},
+            {"name": "RetryUncertain", "displayName": "Retry Uncertain",
+             "choice": {"choices": ["No", "Yes"]}},
+        ]
+        control_graph.extra_fields = {"BatchSize": 3, "RetryUncertain": "No"}
+        control = InitiationControl(control_graph, CONTROL_SETTINGS)
+        properties = SimpleNamespace(metadata={})
+        blob = Mock()
+        blob.get_blob_properties.return_value = properties
+        blob.set_blob_metadata.side_effect = lambda value, lease: setattr(properties, "metadata", value)
+        cohort = MemoryCohort()
+        container = Mock()
+        container.get_blob_client.return_value = cohort
+        lock = CloudRunLock(container, blob)
+        self.doc_sources.return_value = [{"list_item_id": i, "folders": ("Shared",)} for i in (1, 2, 3, 4)]
+        self.email_sources.return_value = []
+        with patch("batch_runner.InitiationControl", return_value=control):
+            with patch("batch_runner.time.monotonic", side_effect=[0, 1, 900]):
+                self.assertEqual(run_batch(self.graph, SETTINGS, lock)["status"], "deferred")
+            self.assertEqual(control_graph.value, "Yes")
+            self.assertEqual(properties.metadata["batch_cursor"], "1")
+            self.doc_sources.return_value = [
+                {"list_item_id": i, "folders": ("Shared",)} for i in (99, 2, 3, 4)]
+            with patch("batch_runner.time.monotonic", return_value=0):
+                self.assertEqual(run_batch(self.graph, SETTINGS, lock)["status"], "finished")
+        self.assertEqual([call.args[-2]["list_item_id"] for call in self.document.call_args_list], [1, 2, 3])
+        self.assertEqual(control_graph.value, "No")
+        self.assertEqual(properties.metadata, {})
+        self.assertIsNone(cohort.data)
+
+    def test_retry_control_runs_document_only_and_resumes_with_checkpoint(self):
+        from initiation_control import InitiationControl
+
+        control_graph = ControlGraph(value="No", mode="Sequential")
+        control_graph.extra_columns = [
+            {"name": "BatchSize", "displayName": "Batch Size", "number": {}},
+            {"name": "RetryUncertain", "displayName": "Retry Uncertain",
+             "choice": {"choices": ["No", "Yes", "In Process"]}},
+        ]
+        control_graph.extra_fields = {"BatchSize": 1, "RetryUncertain": "Yes"}
+        control = InitiationControl(control_graph, CONTROL_SETTINGS)
+        properties = SimpleNamespace(metadata={})
+        blob = Mock()
+        blob.get_blob_properties.return_value = properties
+        blob.set_blob_metadata.side_effect = lambda value, lease: setattr(properties, "metadata", value)
+        cohort = MemoryCohort()
+        container = Mock()
+        container.get_blob_client.return_value = cohort
+        lock = CloudRunLock(container, blob)
+        discover = self.patch("discover_uncertain_documents")
+        discover.return_value = [{"list_item_id": i, "folders": ("Shared",)} for i in (1, 2, 3)]
+        self.existing.return_value = ({i: {"library": "uncertain"} for i in (1, 2, 3)}, {})
+        retry = self.patch("retry_document")
+        retry.return_value = {"status": "uncertain"}
+        with patch("batch_runner.InitiationControl", return_value=control):
+            with patch("batch_runner.time.monotonic", side_effect=[0, 1, 900]):
+                self.assertEqual(run_batch(self.graph, SETTINGS, lock)["status"], "deferred")
+            self.assertEqual(control_graph.value, "No")
+            self.assertEqual(control_graph.extra_fields["RetryUncertain"], "In Process")
+            self.assertEqual(properties.metadata["batch_cursor"], "1")
+            with patch("batch_runner.time.monotonic", return_value=0):
+                self.assertEqual(run_batch(self.graph, SETTINGS, lock)["status"], "finished")
+        self.assertEqual([call.args[-3]["list_item_id"] for call in retry.call_args_list], [1, 2, 3])
+        self.assertEqual(control_graph.value, "No")
+        self.assertEqual(control_graph.extra_fields["RetryUncertain"], "No")
+        self.assertEqual(properties.metadata, {})
+        self.assertIsNone(cohort.data)
+        self.email_sources.assert_not_called()
+        self.document.assert_not_called()
+        self.email.assert_not_called()
 
     def test_runs_both_sources_and_finishes_after_processing(self):
         result = run_batch(self.graph, SETTINGS, self.lock)

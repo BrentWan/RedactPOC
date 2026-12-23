@@ -13,7 +13,7 @@ from reset_poc import ResetError, quote
 from route_held_document import route_held_document
 from rules_engine import _norm
 from run_poc import content_failure_notes, folder_decision, matched_action
-from stage_documents import _check_source, _mark_stopped
+from stage_documents import _check_source, _mark_stopped, _validate_attempt
 from working_metadata import AI_QUEUE_NOTE, document_source_filepath, set_correlation, set_document_notes
 from word_image_assessment import extract_word_for_assessment
 from word_cid_image import remove_cid_image_links
@@ -29,8 +29,7 @@ def queue_ai_document(graph, copy_api, downloader, audit, site_id, libraries, so
     if not isinstance(item_id, str) or not item_id:
         raise ResetError("The staged working copy ID is missing")
     reference = staged.get("run_reference")
-    if not isinstance(reference, str) or not reference:
-        raise ResetError("The staged document run reference is missing")
+    _validate_attempt(reference, "Stopped")
     _check_source(graph, site_id, libraries, source_columns, source)
     if folder_decision(rules, source["folders"], lists)[0]:
         raise ResetError("Folder rules do not permit AI staging")
@@ -112,7 +111,8 @@ def queue_ai_document(graph, copy_api, downloader, audit, site_id, libraries, so
             set_document_notes(graph, site_id, libraries, working_columns, "processing", item_id,
                                source["list_item_id"], reason, expected_list_etag=entry["eTag"])
             if outcome == "stopped":
-                _mark_stopped(graph, list_path, source_columns, source, reason)
+                _mark_stopped(graph, list_path, source_columns, source, reason,
+                              reference=reference, outcome="Stopped")
                 audit.finish_item(audit_id, "Stopped", reason)
         except (AuditError, ResetError) as error:
             raise ResetError("Precheck could not be fully recorded; reconcile Processing, "

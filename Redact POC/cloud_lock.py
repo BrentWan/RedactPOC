@@ -3,7 +3,9 @@ import hashlib
 import json
 import base64
 import re
+import uuid
 
+from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceExistsError
 
 from reset_poc import ResetError
@@ -18,6 +20,8 @@ class CloudRunLock:
         self._active = False
         self._enterprise_attempted = False
         self._enterprise_ready = False
+        self._batch_resume_allowed = False
+        self._batch_write_uncertain = False
 
     @classmethod
     def from_connection_string(cls, connection_string):
@@ -49,8 +53,16 @@ class CloudRunLock:
             self.lease = self.blob.acquire_lease(lease_duration=-1)
         except AzureError as error:
             raise ResetError("Cloud processing lock is unavailable; reconcile before retrying") from error
-        if "enterprise_run_id" in self._coordination_metadata():
+        metadata = self._coordination_metadata()
+        if "enterprise_run_id" in metadata:
             raise ResetError("An Enterprise run requires reconciliation; no processing started")
+        if any(key.startswith("batch_") for key in metadata) and not self._batch_resume_allowed:
+            try:
+                self.lease.release()
+            except AzureError as error:
+                raise ResetError("Pending batch lock release is unverified; reconcile") from error
+            self.lease = None
+            raise ResetError("A batch is pending; resume or reconcile it before other operations")
         self._active = True
         return self
 
@@ -60,6 +72,8 @@ class CloudRunLock:
                 metadata = self._coordination_metadata()
                 if self._enterprise_attempted or "enterprise_run_id" in metadata:
                     raise ResetError("Enterprise run requires reconciliation; lock retained")
+                if self._batch_write_uncertain:
+                    raise ResetError("Batch coordination is unverified; lock retained")
                 try:
                     self.lease.release()
                 except AzureError as error:
@@ -68,6 +82,12 @@ class CloudRunLock:
         finally:
             self._active = False
             self._enterprise_ready = False
+            self._batch_resume_allowed = False
+
+    def allow_batch_resume(self):
+        if self.lease is not None:
+            raise ResetError("Batch resume must be authorized before acquiring the cloud lock")
+        self._batch_resume_allowed = True
 
     def _coordination_metadata(self):
         if self.lease is None:
@@ -99,7 +119,8 @@ class CloudRunLock:
         if not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None:
             raise ResetError("A valid Enterprise run ID is required")
         metadata = self._coordination_metadata()
-        if self._enterprise_attempted or "enterprise_run_id" in metadata:
+        if (self._enterprise_attempted or "enterprise_run_id" in metadata
+                or any(key.startswith("batch_") for key in metadata)):
             raise ResetError("Enterprise coordination is already active; reconcile before continuing")
         metadata["enterprise_run_id"] = run_id
         self._enterprise_attempted = True
@@ -116,6 +137,117 @@ class CloudRunLock:
             raise ResetError("The cloud processing lock is required for Enterprise workers")
         if not self._enterprise_ready or self.enterprise_run() != run_id:
             raise ResetError("Enterprise worker is not authorized for this run; reconcile")
+
+    @staticmethod
+    def _batch_marker(metadata):
+        keys = {"batch_run_id", "batch_digest", "batch_cursor"}
+        present = {key for key in metadata if key.startswith("batch_")}
+        if not present:
+            return None
+        if present != keys:
+            raise ResetError("Batch coordination metadata is incomplete; reconcile")
+        run_id, digest, cursor = (metadata[key] for key in
+                                  ("batch_run_id", "batch_digest", "batch_cursor"))
+        if (not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None
+                or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+                or not isinstance(cursor, str) or not cursor.isascii() or not cursor.isdecimal()
+                or len(cursor) > 16 or int(cursor) > 2 ** 53):
+            raise ResetError("Batch coordination metadata is invalid; reconcile")
+        return run_id, digest, int(cursor)
+
+    def batch_state(self):
+        if not self._active or not self._batch_resume_allowed:
+            raise ResetError("The cloud lock and explicit batch authorization are required")
+        marker = self._batch_marker(self._coordination_metadata())
+        if marker is None:
+            return None
+        run_id, digest, cursor = marker
+        blob = self.container.get_blob_client(f"batch-{run_id}.json")
+        try:
+            properties = blob.get_blob_properties()
+            etag = getattr(properties, "etag", None)
+            if not isinstance(etag, str) or not etag:
+                raise ResetError("Batch cohort version is invalid; reconcile")
+            data = blob.download_blob(etag=etag, match_condition=MatchConditions.IfNotModified).readall()
+        except AzureError as error:
+            raise ResetError("Batch cohort could not be read; reconcile") from error
+        if not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != digest:
+            raise ResetError("Batch cohort does not match its saved digest; reconcile")
+        return {"run_id": run_id, "cursor": cursor, "data": data, "etag": etag}
+
+    def begin_batch(self, data):
+        if not self._active or not self._batch_resume_allowed:
+            raise ResetError("The cloud lock and explicit batch authorization are required")
+        if not isinstance(data, bytes) or not data:
+            raise ResetError("Batch cohort data must be non-empty bytes")
+        metadata = self._coordination_metadata()
+        if self._batch_marker(metadata) is not None or "enterprise_run_id" in metadata:
+            raise ResetError("Another coordinated run is active; reconcile")
+        run_id = uuid.uuid4().hex
+        digest = hashlib.sha256(data).hexdigest()
+        blob = self.container.get_blob_client(f"batch-{run_id}.json")
+        self._batch_write_uncertain = True
+        try:
+            blob.upload_blob(data, overwrite=False)
+            properties = blob.get_blob_properties()
+            etag = getattr(properties, "etag", None)
+            if not isinstance(etag, str) or not etag:
+                raise ResetError("Batch cohort version is invalid; reconcile")
+            actual = blob.download_blob(etag=etag, match_condition=MatchConditions.IfNotModified).readall()
+            if actual != data:
+                raise ResetError("Batch cohort could not be verified; reconcile")
+            metadata.update(batch_run_id=run_id, batch_digest=digest, batch_cursor="0")
+            self.blob.set_blob_metadata(metadata, lease=self.lease)
+        except AzureError as error:
+            raise ResetError("Batch cohort could not be saved; reconcile") from error
+        state = self.batch_state()
+        if state is None or state["run_id"] != run_id or state["cursor"] != 0 or state["data"] != data:
+            raise ResetError("Batch cohort could not be verified; reconcile")
+        self._batch_write_uncertain = False
+        return state
+
+    def advance_batch(self, run_id, cursor):
+        if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
+            raise ResetError("Batch cursor is invalid")
+        state = self.batch_state()
+        if state is None or state["run_id"] != run_id or cursor < state["cursor"]:
+            raise ResetError("Batch cursor or run identity changed; reconcile")
+        metadata = self._coordination_metadata()
+        if self._batch_marker(metadata) != (run_id, hashlib.sha256(state["data"]).hexdigest(), state["cursor"]):
+            raise ResetError("Batch coordination changed; reconcile")
+        metadata["batch_cursor"] = str(cursor)
+        self._batch_write_uncertain = True
+        try:
+            self.blob.set_blob_metadata(metadata, lease=self.lease)
+        except AzureError as error:
+            raise ResetError("Batch progress could not be saved; reconcile") from error
+        actual = self.batch_state()
+        if actual is None or actual["run_id"] != run_id or actual["cursor"] != cursor:
+            raise ResetError("Batch progress could not be verified; reconcile")
+        self._batch_write_uncertain = False
+
+    def finish_batch(self, run_id, expected_cursor):
+        state = self.batch_state()
+        if (state is None or state["run_id"] != run_id
+                or state["cursor"] != expected_cursor):
+            raise ResetError("Batch completion does not match saved progress; reconcile")
+        metadata = self._coordination_metadata()
+        if self._batch_marker(metadata) != (run_id, hashlib.sha256(state["data"]).hexdigest(), expected_cursor):
+            raise ResetError("Batch coordination changed; reconcile")
+        self._batch_write_uncertain = True
+        try:
+            blob = self.container.get_blob_client(f"batch-{run_id}.json")
+            blob.delete_blob(etag=state["etag"], match_condition=MatchConditions.IfNotModified)
+            if blob.exists():
+                raise ResetError("Batch cohort deletion could not be verified; reconcile")
+            for key in ("batch_run_id", "batch_digest", "batch_cursor"):
+                del metadata[key]
+            self.blob.set_blob_metadata(metadata, lease=self.lease)
+        except AzureError as error:
+            raise ResetError("Batch completion could not be saved; reconcile") from error
+        if self._batch_marker(self._coordination_metadata()) is not None:
+            raise ResetError("Batch completion could not be verified; reconcile")
+        self._batch_write_uncertain = False
 
     def reset_boundary(self, audit_base):
         if not self._active:

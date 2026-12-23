@@ -329,6 +329,27 @@ class WordImageTests(unittest.TestCase):
         result, _ = self.classify(facts)
         self.assertEqual(result["existing_assessment"]["existing_staff_matches"], ["current staff"])
 
+    def test_unlinked_su_does_not_override_image_safety(self):
+        facts = {**self.facts, "people_complete": False,
+                 "person_uncertainties": [{"mention": "SU", "possible_reference_person": None,
+                                           "reason": "ambiguous_reference"}],
+                 "images": [{"index": 1, "text": "The SU requested support.", "sensitive": True}]}
+        resolution = {"people_complete": True, "person_uncertainties": [],
+                      "person_recheck": {"SU": "not_reference_person"}, "ai_confidence": 80}
+        def encoded(body):
+            return io.BytesIO(json.dumps({"status": "completed", "output": [{"content": [{
+                "type": "output_text", "text": json.dumps(body)}]}]}).encode())
+        with patch.dict("os.environ", {"WORD_IMAGE_TEST_KEY": "test"}), \
+             patch("urllib.request.urlopen", side_effect=[encoded(model_response_facts(facts)),
+                                                         encoded(resolution)]):
+            result, clear = recheck_person_matches(
+                lambda candidates: classify_word_images(self.settings, RULES, LISTS, self.text,
+                                                        self.images, recheck_people=candidates),
+                lambda: None)
+        self.assertTrue(result["people_complete"])
+        self.assertIn("rechecked against document context", result["person_recheck_note"])
+        self.assertFalse(clear)
+
     def test_current_only_match_preserves_medical_and_image_safety(self):
         medical = {**RULES[2], "Review Condition": "Current and former staff and residents"}
         facts = {**self.facts, "medical": True, "medical_person_association": "associated",

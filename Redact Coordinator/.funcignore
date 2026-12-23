@@ -1,0 +1,10 @@
+.env
+.env.*
+.venv
+__pycache__
+*.pyc
+local.settings.json
+test_*.py
+build_deployment.py
+auth_settings_preview.py
+storage_access_preview.py

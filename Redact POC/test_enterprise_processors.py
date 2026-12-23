@@ -32,6 +32,11 @@ class SyntheticGraph(AuditGraph):
                       "@odata.etag": '"v1"'}
         self.email_writes = 0
 
+    def pages(self, path):
+        if path == "/sites/site/lists/source-list/columns":
+            return self.document.pages(path)
+        return super().pages(path)
+
     def request(self, path, method="GET", body=None, etag=None):
         if path.startswith("/users/"):
             if method == "PATCH":
@@ -70,6 +75,7 @@ class EnterpriseProcessorTests(unittest.TestCase):
         return job_id, result
 
     def test_synthetic_document_and_email_use_enterprise_audits_and_frozen_folder_rules(self):
+        self.graph.document.fields["Notes"] = "Earlier attempt"
         with self.assertRaisesRegex(ResetError, "Enterprise.*lock retained"):
             with self.lock:
                 self.lock.begin_enterprise(RUN)
@@ -78,6 +84,9 @@ class EnterpriseProcessorTests(unittest.TestCase):
         self.assertEqual((doc["status"], doc["processing_status"]), ("held", "stopped"))
         self.assertEqual((email["status"], email["processing_status"]), ("held", "awaiting_mailbox_update"))
         self.assertEqual(self.graph.document.fields["Status"], "No")
+        self.assertIn(f"Run reference: E{RUN}_{doc_id}\nOutcome: Stopped\n",
+                      self.graph.document.fields["Notes"])
+        self.assertNotIn("Earlier attempt", self.graph.document.fields["Notes"])
         self.assertEqual(self.graph.email_writes, 1)
         audits = {fields["RunReference"]: fields for fields in self.graph.items.values()}
         self.assertEqual(audits[f"E{RUN}_{doc_id}"]["ProcessingMode"], "Enterprise")
@@ -98,9 +107,10 @@ class EnterpriseProcessorTests(unittest.TestCase):
                     process_email=self.processors.email)
         self.assertEqual(self.graph.email_writes, 0)
         self.assertEqual(len(self.graph.items), 1)
-        self.assertEqual(self.store.table.rows[(f"{RUN}-{job_id[:2]}", job_id)][0]["state"], "claimed")
+        self.assertEqual(self.store.table.rows[(f"{RUN}-{job_id[:2]}", job_id)][0]["state"], "reconciliation")
+        self.assertIsNone(self.store.claim(RUN, job_id))
 
-    def test_changed_email_source_keeps_claim_and_audit_pending_for_reconciliation(self):
+    def test_changed_email_source_quarantines_job_and_keeps_audit_pending(self):
         self.graph.email["changeKey"] = "changed"
         job_id = self.store.create_job(RUN, "email", EMAIL["message_id"], EMAIL, self.digest)
         with self.assertRaisesRegex(ResetError, "changed"):
@@ -111,12 +121,13 @@ class EnterpriseProcessorTests(unittest.TestCase):
                     coordination=self.lock, process_document=self.processors.document,
                     process_email=self.processors.email)
         self.assertEqual(self.graph.email_writes, 0)
-        self.assertEqual(self.store.table.rows[(f"{RUN}-{job_id[:2]}", job_id)][0]["state"], "claimed")
+        self.assertEqual(self.store.table.rows[(f"{RUN}-{job_id[:2]}", job_id)][0]["state"], "reconciliation")
+        self.assertIsNone(self.store.claim(RUN, job_id))
         audit = next(iter(self.graph.items.values()))
         self.assertEqual(audit["ProcessingMode"], "Enterprise")
         self.assertNotIn("Outcome", audit)
 
-    def test_moved_document_stops_before_a_copy_and_leaves_claim_for_reconciliation(self):
+    def test_moved_document_stops_before_a_copy_and_quarantines_job(self):
         self.graph.document.folder = ("Moved",)
         job_id = self.store.create_job(RUN, "document", "42", DOCUMENT, self.digest)
         with self.assertRaisesRegex(ResetError, "folder changed"):
@@ -128,7 +139,8 @@ class EnterpriseProcessorTests(unittest.TestCase):
                     process_email=self.processors.email)
         self.assertEqual(self.graph.document.fields["Status"], "not yet")
         self.assertFalse(any(call[1] == "PATCH" for call in self.graph.document.calls))
-        self.assertEqual(self.store.table.rows[(f"{RUN}-{job_id[:2]}", job_id)][0]["state"], "claimed")
+        self.assertEqual(self.store.table.rows[(f"{RUN}-{job_id[:2]}", job_id)][0]["state"], "reconciliation")
+        self.assertIsNone(self.store.claim(RUN, job_id))
         audit = next(iter(self.graph.items.values()))
         self.assertEqual((audit["ProcessingMode"], audit["Outcome"]), ("Enterprise", "Fail"))
 

@@ -6,7 +6,7 @@ from reset_poc import ResetError, quote
 from run_poc import is_review_outcome
 from sensitivity_label_check import (_label_id, label_checks_disabled, source_label_ids,
                                      validate_label_policy, working_label_ids)
-from stage_documents import _check_source, _mark_processed, _mark_stopped
+from stage_documents import _check_source, _mark_processed, _mark_stopped, _validate_attempt
 from working_metadata import (AI_QUEUE_NOTE, REDACTED_COPY_NOTE, TRANSFORMED_COPY_NOTE,
                               document_source_filepath, set_correlation)
 
@@ -15,9 +15,12 @@ def _route_copy(graph, copy_api, audit, site_id, libraries, source_columns, work
                 source, *, item_id, audit_id, reference, reason, origin_key, destination_key,
                 audit_outcome, result_status, expected_etag=None, expected_notes=None,
                 label_policy=None):
+    _validate_attempt(reference, audit_outcome)
     labels = {"processing": "Processing", "ai_to_review": "AI To Review",
               "uncertain": "Uncertain", "to_be_checked": "To Be Checked", "processed": "Processed"}
     success = result_status == "success"
+    if success != (audit_outcome == "Success"):
+        raise ResetError("Handoff status and audit outcome do not match")
     skip_labels = label_checks_disabled(label_policy)
     if success:
         if (origin_key != "ai_to_review" or destination_key != "processed"
@@ -88,7 +91,11 @@ def _route_copy(graph, copy_api, audit, site_id, libraries, source_columns, work
                 or working["size"] != original["size"]):
             raise ResetError("Working content changed during label checks")
 
-    folder = ensure_folder_path(graph, destination_drive, source["folders"])
+    folders = source["folders"]
+    permit = source.get("_retry_permit")
+    if destination_key == "uncertain" and permit is not None:
+        folders = (f"__RedactIT_Retry_{permit.run_id}", *folders)
+    folder = ensure_folder_path(graph, destination_drive, folders)
     try:
         destination_id = copy_item(graph, copy_api, origin_drive, item_id, working["eTag"],
                                    destination_drive, folder, source["name"])
@@ -121,16 +128,20 @@ def _route_copy(graph, copy_api, audit, site_id, libraries, source_columns, work
         graph.request(f"/drives/{quote(origin_drive)}/items/{quote(item_id)}",
                       method="DELETE", etag=working["eTag"])
         if success:
-            _mark_processed(graph, list_path, source_columns, source, reason)
+            _mark_processed(graph, list_path, source_columns, source, reason, reference=reference)
         else:
-            _mark_stopped(graph, list_path, source_columns, source, reason)
+            _mark_stopped(graph, list_path, source_columns, source, reason,
+                          reference=reference, outcome=audit_outcome)
         audit.finish_item(audit_id, audit_outcome, reason)
     except (AuditError, ResetError) as error:
         raise ResetError(f"{labels[destination_key]} handoff incomplete; reconcile "
                          f"{labels[origin_key]}, {labels[destination_key]}, "
                          f"Main Server metadata and the audit before retrying: {error}") from error
-    return {"status": result_status, "reason": reason, "drive_item_id": destination_id,
-            "audit_item_id": audit_id, "run_reference": reference}
+    result = {"status": result_status, "reason": reason, "drive_item_id": destination_id,
+              "audit_item_id": audit_id, "run_reference": reference}
+    if permit is not None:
+        result["destination_key"] = destination_key
+    return result
 
 
 def route_held_document(graph, copy_api, audit, site_id, libraries, source_columns,
@@ -158,6 +169,8 @@ def route_redacted_output(graph, copy_api, downloader, audit, site_id, libraries
     output_id = saved.get("drive_item_id")
     success = destination_key == "processed"
     skip_labels = label_checks_disabled(label_policy)
+    reference = queued.get("run_reference")
+    _validate_attempt(reference, "Success" if success else "To Be Checked")
     if success:
         if not isinstance(label_policy, dict):
             raise ResetError("Successful handoff requires an explicit label policy")
@@ -301,12 +314,17 @@ def route_redacted_output(graph, copy_api, downloader, audit, site_id, libraries
         graph.request(f"/drives/{quote(queue_drive)}/items/{quote(queue_id)}",
                       method="DELETE", etag=queue["eTag"])
         if success:
-            _mark_processed(graph, list_path, source_columns, source, reason)
+            _mark_processed(graph, list_path, source_columns, source, reason, reference=reference)
         else:
-            _mark_stopped(graph, list_path, source_columns, source, reason)
+            _mark_stopped(graph, list_path, source_columns, source, reason,
+                          reference=reference, outcome="To Be Checked")
         audit.finish_item(audit_id, "Success" if success else "To Be Checked", reason)
     except (AuditError, ResetError) as error:
         raise ResetError("Redacted handoff incomplete; reconcile Processing, AI To Review, "
                          f"the destination library, source metadata and audit: {error}") from error
-    return {"status": "success" if success else "to_be_checked", "reason": reason, "drive_item_id": destination_id,
-            "audit_item_id": audit_id, "run_reference": queued["run_reference"]}
+    result = {"status": "success" if success else "to_be_checked", "reason": reason,
+              "drive_item_id": destination_id, "audit_item_id": audit_id,
+              "run_reference": queued["run_reference"]}
+    if source.get("_retry_permit") is not None:
+        result["destination_key"] = destination_key
+    return result

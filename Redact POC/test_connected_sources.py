@@ -61,6 +61,33 @@ class SourceTests(unittest.TestCase):
             list(documents(InvalidGraph(), {"drive_id": "drive"},
                            {"redaction_processed": "Status"}))
 
+    def test_retry_discovery_only_returns_selected_no_sources(self):
+        items = list(documents(DocumentGraph(), {"drive_id": "drive"},
+                               {"redaction_processed": "Status"}, retry_ids={1, 2, 3}))
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["list_item_id"], 1)
+        self.assertEqual(items[0]["expected_status"], "No")
+        self.assertEqual(list(documents(DocumentGraph(), {"drive_id": "drive"},
+                                        {"redaction_processed": "Status"}, retry_ids={2})), [])
+
+    def test_retry_discovery_rejects_invalid_id_sets(self):
+        for retry_ids in ([1], {True}, {0}, {"1"}, {2 ** 53 + 1}):
+            with self.subTest(retry_ids=retry_ids), self.assertRaisesRegex(ResetError, "Retry source IDs"):
+                list(documents(DocumentGraph(), {"drive_id": "drive"},
+                               {"redaction_processed": "Status"}, retry_ids=retry_ids))
+
+    def test_retry_discovery_rejects_non_integral_source_identity(self):
+        class InvalidGraph(DocumentGraph):
+            def request(self, path):
+                entry = super().request(path)
+                if "/done/listItem" in path:
+                    entry["id"] = True
+                return entry
+
+        with self.assertRaisesRegex(ResetError, "invalid list item ID"):
+            list(documents(InvalidGraph(), {"drive_id": "drive"},
+                           {"redaction_processed": "Status"}, retry_ids={1}))
+
     def test_mailbox_recurses_and_excludes_processed_categories(self):
         settings = {"email": {"shared_mailbox": "mailbox", "mail_folder_path": "Inbox/Redact Emails"}}
         items = list(messages(MailGraph(), settings))

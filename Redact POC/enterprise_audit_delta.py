@@ -19,12 +19,14 @@ def _validate_link(link):
 def _read_delta_pages(audit, expected, pages, observe):
     required_fields = {audit.columns[key] for key in DELTA_AUDIT_FIELDS}
     finished = False
+    seen = set()
     for entry in pages:
         if not isinstance(entry, (tuple, list)) or len(entry) != 2:
             raise AuditError("The delta page is invalid")
         request_link, response = entry
         if finished or request_link != expected or not isinstance(response, dict):
             raise AuditError("The delta page sequence is invalid")
+        seen.add(expected)
         values = response.get("value")
         has_next = "@odata.nextLink" in response
         has_delta = "@odata.deltaLink" in response
@@ -32,6 +34,8 @@ def _read_delta_pages(audit, expected, pages, observe):
             raise AuditError("The delta page is incomplete")
         link = response["@odata.nextLink" if has_next else "@odata.deltaLink"]
         _validate_link(link)
+        if has_next and link in seen:
+            raise AuditError("The delta page sequence repeats")
         for item in values:
             if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
                     or not item["id"] or item["id"] != item["id"].strip()):
@@ -43,8 +47,7 @@ def _read_delta_pages(audit, expected, pages, observe):
                 raise AuditError("A delta audit entry has incomplete fields")
             document = audit._document_audit_issue(item)
             email = audit._email_audit_issue(item)
-            kinds = (document["kind"] if document else None, email["kind"] if email else None)
-            observe(item["id"], kinds)
+            observe(item["id"], (document, email))
         expected = link
         finished = has_delta
     if not finished:
@@ -62,7 +65,8 @@ class AuditDeltaObservation:
     def apply(self, pages):
         changes = {}
 
-        def observe(item_id, kinds):
+        def observe(item_id, issues):
+            kinds = tuple(issue["kind"] if issue else None for issue in issues)
             if any(kinds):
                 changes[item_id] = kinds
             elif item_id in self._issues:

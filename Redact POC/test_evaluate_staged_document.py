@@ -1173,6 +1173,8 @@ class EvaluationTests(unittest.TestCase):
              "contradictory person-match diagnostics"),
             ("Model medical uncertainty diagnostic is invalid: unexpected scope medical_status",
              "unexpected medical-status uncertainty scope"),
+            ("Model primary subject is missing for a listed person",
+             "listed primary subject missing from model assessment"),
         )
 
         for error, label in errors:
@@ -1200,6 +1202,89 @@ class EvaluationTests(unittest.TestCase):
                 self.assertAlmostEqual(audit_graph.items[audit_id]["EstRunCost"], 2 * 0.0036302)
                 self.assertIsNone(audit_graph.items[audit_id]["AIConfidence"])
 
+    def test_pdf_retries_missing_primary_then_applies_medical_association_and_su_rules(self):
+        source = {**SOURCE, "name": "example.pdf"}
+        self.graph.source = source
+        self.original["name"] = self.working["name"] = source["name"]
+        medical = {**RULES[2], "Review Condition": "Current and former staff and residents"}
+        base = {**EMPTY_EXISTING, "existing_staff_matches": ["Current Staff"],
+                "medical": True, "medical_person_association": "not_associated",
+                "people": [], "people_complete": False, "subject_status": "listed_person",
+                "primary_subject": None, "pages": [{
+                    "page": 1, "text": "Current Staff received a report that the unnamed SU was prescribed medication."}],
+                "person_uncertainties": [{"mention": "SU", "possible_reference_person": None,
+                                          "reason": "ambiguous_reference"}]}
+        corrected = {**base, "subject_status": "other"}
+        person_recheck = {"people_complete": True, "person_uncertainties": [],
+                          "person_recheck": {"SU": "not_reference_person"}, "ai_confidence": 80}
+        medical_recheck = {"medical": True, "medical_evidence": "was prescribed medication",
+                           "subject_name": None, "subject_evidence": None,
+                           "association": "not_associated", "ai_confidence": 80}
+
+        def encoded(body):
+            return io.BytesIO(json.dumps({"model": MODEL, "usage": USAGE, "status": "completed",
+                          "output": [{"content": [{"type": "output_text", "text": json.dumps(body)}]}]}).encode())
+
+        audit_graph = AuditGraph()
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
+        audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
+        with patch("test_evaluate_staged_document.RULES", [medical, RULES[3]]), \
+             patch.dict(SETTINGS["ai"], {"api_key_env_var": "DOC_TEST_KEY",
+                                       "responses_endpoint": "https://example.invalid"}), \
+             patch.dict("os.environ", {"DOC_TEST_KEY": "test"}), \
+             patch("urllib.request.urlopen", side_effect=[
+                 encoded(model_response_facts(base)),
+                 encoded(model_response_facts(corrected)),
+                 encoded(person_recheck),
+                 encoded(medical_recheck)]) as send:
+            result = self.evaluate(source, {**STAGED, "audit_item_id": audit_id})
+        self.assertEqual(result["outcome"], "ready")
+        self.assertIn("rechecked against document context", result["reason"])
+        self.assertIn("medical subject unnamed", result["reason"])
+        self.assertIn("listed primary subject missing", result["reason"])
+        self.assertEqual(send.call_count, 4)
+        self.assertAlmostEqual(audit_graph.items[audit_id]["EstRunCost"], 4 * 0.0036302)
+
+    def test_pdf_unidentified_alias_recheck_preserves_medical_review_and_cost(self):
+        source = {**SOURCE, "name": "example.pdf"}
+        self.graph.source = source
+        self.original["name"] = self.working["name"] = source["name"]
+        medical = {**RULES[2], "Review Condition": "Current and former staff and residents"}
+        initial = {**EMPTY_EXISTING, "existing_staff_matches": ["Current Staff"],
+                   "medical": True, "medical_person_association": "associated",
+                   "people": [], "people_complete": False, "subject_status": "other",
+                   "primary_subject": None,
+                   "pages": [{"page": 1, "text": "Current Staff takes medication. The SU was present."}],
+                   "person_uncertainties": [{"mention": None, "possible_reference_person": "Jane Example",
+                                             "reason": "possible_alias"}]}
+        person_recheck = {"people_complete": True, "person_uncertainties": [], "person_recheck": {},
+                          "unidentified_reference_checks": {"Jane Example": "no_supported_link"},
+                          "ai_confidence": 80}
+        medical_recheck = {"medical": True, "medical_evidence": "takes medication",
+                           "subject_name": "Current Staff", "subject_evidence": "Current Staff",
+                           "association": "associated", "ai_confidence": 80}
+
+        def encoded(body):
+            return io.BytesIO(json.dumps({"model": MODEL, "usage": USAGE, "status": "completed",
+                          "output": [{"content": [{"type": "output_text", "text": json.dumps(body)}]}]}).encode())
+
+        audit_graph = AuditGraph()
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
+        audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
+        with patch("test_evaluate_staged_document.RULES", [medical, RULES[3]]), \
+             patch.dict(SETTINGS["ai"], {"api_key_env_var": "DOC_TEST_KEY",
+                                       "responses_endpoint": "https://example.invalid"}), \
+             patch.dict("os.environ", {"DOC_TEST_KEY": "test"}), \
+             patch("urllib.request.urlopen", side_effect=[
+                 encoded(model_response_facts(initial)), encoded(person_recheck),
+                 encoded(medical_recheck)]) as send:
+            result = self.evaluate(source, {**STAGED, "audit_item_id": audit_id})
+        self.assertEqual(result["outcome"], "to_be_checked")
+        self.assertIn("rechecked against document context", result["reason"])
+        self.assertIn("associated", result["reason"])
+        self.assertEqual(send.call_count, 3)
+        self.assertAlmostEqual(audit_graph.items[audit_id]["EstRunCost"], 3 * 0.0036302)
+
     def test_second_targeted_validation_failure_stays_uncertain(self):
         source = {**SOURCE, "name": "example.txt"}
         self.graph.source = source
@@ -1221,6 +1306,52 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "uncertain")
         self.assertIn("one bounded AI validation retry attempted", result["reason"])
         self.assertAlmostEqual(audit_graph.items[audit_id]["EstRunCost"], 2 * 0.0036302)
+
+    def test_pdf_repeated_missing_primary_is_held(self):
+        source = {**SOURCE, "name": "example.pdf"}
+        self.graph.source = source
+        self.original["name"] = self.working["name"] = source["name"]
+        audit_graph = AuditGraph()
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
+        audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
+        calls = []
+
+        def classify(*args, on_usage, on_confidence=None):
+            calls.append(True)
+            on_usage(USAGE, MODEL)
+            raise PocError("Model primary subject is missing for a listed person")
+
+        with patch("evaluate_staged_document.classify_pdf", side_effect=classify):
+            result = self.evaluate(source, {**STAGED, "audit_item_id": audit_id})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["outcome"], "uncertain")
+        self.assertIn("one bounded AI validation retry attempted", result["reason"])
+        self.assertAlmostEqual(audit_graph.items[audit_id]["EstRunCost"], 2 * 0.0036302)
+
+    def test_pdf_missing_primary_retry_preserves_a_confirmed_former_person(self):
+        source = {**SOURCE, "name": "example.pdf"}
+        self.graph.source = source
+        self.original["name"] = self.working["name"] = source["name"]
+        audit_graph = AuditGraph()
+        self.audit = AuditLog(audit_graph, AUDIT_SETTINGS, processing_mode="Sequential")
+        audit_id, _ = self.audit.start_item(filename=source["name"], source_item_id=42)
+        calls = []
+
+        def classify(*args, on_usage, on_confidence=None):
+            calls.append(True)
+            on_usage(USAGE, MODEL)
+            if len(calls) == 1:
+                raise PocError("Model primary subject is missing for a listed person")
+            return ({"existing_assessment": EMPTY_EXISTING, "medical": False,
+                     "people": ["Jane Example"], "people_complete": True,
+                     "subject_status": "listed_person", "primary_subject": "Jane Example"},
+                    "Jane Example attended.")
+
+        with patch("evaluate_staged_document.classify_pdf", side_effect=classify):
+            result = self.evaluate(source, {**STAGED, "audit_item_id": audit_id})
+        self.assertEqual(result["outcome"], "ready_after_redaction")
+        self.assertEqual(result["names_to_redact"], ["jane example"])
+        self.assertEqual(len(calls), 2)
 
     def test_semantic_person_uncertainty_is_not_retried(self):
         source = {**SOURCE, "name": "example.txt"}

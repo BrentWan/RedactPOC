@@ -33,6 +33,8 @@ class FakeGraph:
         self.versions = {}
         self.fail_post = False
         self.unique = True
+        self.processing_notes_max_length = None
+        self.item_list_reads = 0
 
     def pages(self, path):
         if "/lists?" in path:
@@ -43,7 +45,8 @@ class FakeGraph:
                  "text": {"maxLength": 255}, "enforceUniqueValues": self.unique},
                 {"displayName": "Outcome", "name": "Outcome",
                  "choice": {"choices": ["Success", "Fail", "To Be Checked", "Stopped", "Uncertain"]}},
-                {"displayName": "Processing Notes", "name": "ProcessingNotes", "text": {}},
+                {"displayName": "Processing Notes", "name": "ProcessingNotes",
+                 "text": {"maxLength": self.processing_notes_max_length}},
                 {"displayName": "Processing Mode", "name": "ProcessingMode",
                  "text": {"maxLength": 255}},
                 {"displayName": "Filename", "name": "Filename", "text": {"maxLength": 255}},
@@ -57,6 +60,7 @@ class FakeGraph:
             ]
             return iter(cols)
         if "/items?" in path:
+            self.item_list_reads += 1
             query = parse_qs(urlsplit(path).query)
             if "$filter" in query:
                 value = query["$filter"][0].split("'")[1]
@@ -668,8 +672,187 @@ class AuditTests(unittest.TestCase):
         audit.finish_item(finished, "Uncertain", "Reconciled by operator.")
         audit.start_item(filename="same.txt", source_item_id=420)
         audit.start_item(message_id="pending-email")
-        audit.start_item(filename="renamed.txt", source_item_id=42)
+        audit.start_item(filename="renamed.txt", source_item_id=42, retry_document=True)
         self.assertEqual(len(graph.items), 4)
+
+    def test_document_retry_notes_include_prior_attempts_newest_first_without_recursion(self):
+        graph = FakeGraph()
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        first, _ = audit.start_item(filename="example.txt", source_item_id=42)
+        audit.finish_item(first, "Uncertain", "First attempt unique note.")
+        first_note = graph.items[first]["ProcessingNotes"]
+
+        second, _ = audit.start_item(
+            filename="example.txt", source_item_id=42, retry_document=True)
+        self.assertIn("First attempt unique note.", graph.items[second]["ProcessingNotes"])
+        audit.finish_item(second, "Uncertain", "Second attempt unique note.")
+        second_note = graph.items[second]["ProcessingNotes"]
+
+        third, _ = audit.start_item(
+            filename="example.txt", source_item_id=42, retry_document=True)
+        third_note = graph.items[third]["ProcessingNotes"]
+        self.assertIn("Previous attempts: 2", third_note)
+        self.assertLess(third_note.index("Audit item 2 outcome: Uncertain"),
+                        third_note.index("Audit item 1 outcome: Uncertain"))
+        self.assertLess(third_note.index("Second attempt unique note."),
+                        third_note.index("First attempt unique note."))
+        self.assertEqual(third_note.count("First attempt unique note."), 1)
+        self.assertEqual(graph.items[first]["ProcessingNotes"], first_note)
+        self.assertEqual(graph.items[second]["ProcessingNotes"], second_note)
+
+        audit.finish_item(third, "Uncertain", "Third attempt unique note.")
+        self.assertIn("Second attempt unique note.", graph.items[third]["ProcessingNotes"])
+        self.assertIn("First attempt unique note.", graph.items[third]["ProcessingNotes"])
+
+    def test_normal_document_attempt_does_not_copy_prior_audit_notes(self):
+        graph = FakeGraph()
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        previous, _ = audit.start_item(filename="example.txt", source_item_id=42)
+        audit.finish_item(previous, "Success", "Previous success notes.")
+        current, _ = audit.start_item(filename="example.txt", source_item_id=42)
+        audit.finish_item(current, "Uncertain", "Current uncertainty.")
+        self.assertNotIn("Previous success notes.", graph.items[current]["ProcessingNotes"])
+        self.assertIn("Previous success notes.", graph.items[previous]["ProcessingNotes"])
+
+    def test_document_history_does_not_mix_source_ids_or_email_attempts(self):
+        graph = FakeGraph()
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        same_source, _ = audit.start_item(filename="same.txt", source_item_id=42)
+        audit.finish_item(same_source, "Uncertain", "Same source history.")
+        other_source, _ = audit.start_item(filename="other.txt", source_item_id=43)
+        audit.finish_item(other_source, "Uncertain", "Different source history.")
+        email, _ = audit.start_item(message_id="source-message")
+        audit.finish_item(email, "Uncertain", "Email history.")
+
+        retry, _ = audit.start_item(
+            filename="renamed.txt", source_item_id=42, retry_document=True)
+        notes = graph.items[retry]["ProcessingNotes"]
+        self.assertIn("Same source history.", notes)
+        self.assertNotIn("Different source history.", notes)
+        self.assertNotIn("Email history.", notes)
+        self.assertNotIn("source-message", notes)
+
+    def test_pre_ai_document_retry_with_history_can_be_recovered(self):
+        graph = FakeGraph()
+        original = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        first, _ = original.start_item(filename="example.txt", source_item_id=42)
+        original.finish_item(first, "Uncertain", "Prior attempt note.")
+
+        writer = AuditLog(
+            graph, SETTINGS, processing_mode="Sequential",
+            now=lambda: original.started_at + timedelta(minutes=5))
+        retry, reference = writer.start_item(
+            filename="example.txt", source_item_id=42, retry_document=True)
+        recovered = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        recovered.recover_pending_document(
+            item_id=retry, reference=reference, filename="example.txt", source_item_id=42)
+        recovered.begin_ai_request(retry)
+
+        self.assertIn("Prior attempt note.", graph.items[retry]["ProcessingNotes"])
+
+    def test_pre_ai_retry_without_embedded_history_remains_recoverable(self):
+        graph = FakeGraph()
+        original = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        first, _ = original.start_item(filename="example.txt", source_item_id=42)
+        original.finish_item(first, "Uncertain", "Prior attempt note.")
+
+        writer = AuditLog(
+            graph, SETTINGS, processing_mode="Sequential",
+            now=lambda: original.started_at + timedelta(minutes=5))
+        retry, reference = writer.start_item(
+            filename="example.txt", source_item_id=42, retry_document=False)
+        recovered = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        recovered.recover_pending_document(
+            item_id=retry, reference=reference, filename="example.txt", source_item_id=42)
+        recovered.begin_ai_request(retry)
+
+        self.assertNotIn("Prior attempt note.", graph.items[retry]["ProcessingNotes"])
+
+    def test_document_history_frames_marker_text_without_losing_or_duplicating_it(self):
+        graph = FakeGraph()
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        marker_text = "\n\n--- Previous document attempts (newest first) ---\n\n"
+        first, _ = audit.start_item(filename="example.txt", source_item_id=42)
+        audit.finish_item(first, "Uncertain", f"Outcome text: before{marker_text}after.")
+
+        second, _ = audit.start_item(
+            filename="example.txt", source_item_id=42, retry_document=True)
+        self.assertIn(f"before{marker_text}after.", graph.items[second]["ProcessingNotes"])
+        audit.finish_item(second, "Stopped", "Second attempt reason.")
+
+        third, _ = audit.start_item(
+            filename="example.txt", source_item_id=42, retry_document=True)
+        notes = graph.items[third]["ProcessingNotes"]
+        self.assertEqual(notes.count(marker_text), 1)
+        self.assertIn("Audit item 2 outcome: Stopped", notes)
+        self.assertIn("Audit item 1 outcome: Uncertain", notes)
+        self.assertLess(notes.index("Audit item 2 outcome: Stopped"),
+                        notes.index("Audit item 1 outcome: Uncertain"))
+        self.assertIn(f"before{marker_text}after.", notes)
+
+    def test_retry_history_rejects_non_numeric_matching_audit_ids(self):
+        graph = FakeGraph()
+        graph.items["not-numeric"] = {
+            "RunReference": "legacy", "Outcome": "Uncertain",
+            "ProcessingNotes": "Main Server list item ID: 42\nPrior note.",
+            "Filename": "example.txt", "MessageID": None,
+        }
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        normal, _ = audit.start_item(
+            filename="other.txt", source_item_id=42, retry_document=False)
+        self.assertNotIn("Prior note.", graph.items[normal]["ProcessingNotes"])
+
+        with self.assertRaisesRegex(AuditError, "not numeric"):
+            audit.start_item(
+                filename="example.txt", source_item_id=42, retry_document=True)
+        self.assertEqual(len(graph.items), 2)
+
+    def test_document_history_reuses_outstanding_audit_scan(self):
+        graph = FakeGraph()
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        first, _ = audit.start_item(filename="example.txt", source_item_id=42)
+        self.assertEqual(graph.item_list_reads, 1)
+        audit.finish_item(first, "Uncertain", "Prior attempt.")
+
+        graph.item_list_reads = 0
+        retry, _ = audit.start_item(filename="example.txt", source_item_id=42, retry_document=True)
+        self.assertEqual(graph.item_list_reads, 1)
+        self.assertIn("Prior attempt.", graph.items[retry]["ProcessingNotes"])
+
+        graph.item_list_reads = 0
+        with self.assertRaisesRegex(AuditError, "unresolved"):
+            audit.start_item(filename="example.txt", source_item_id=42, retry_document=True)
+        self.assertEqual(graph.item_list_reads, 1)
+
+    def test_document_history_column_limit_fails_without_creating_retry(self):
+        graph = FakeGraph()
+        graph.processing_notes_max_length = 220
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        item, _ = audit.start_item(filename="example.txt", source_item_id=42)
+        audit.finish_item(item, "Uncertain", "A" * 100)
+        original = graph.items[item].copy()
+
+        with self.assertRaisesRegex(AuditError, "column limit"):
+            audit.start_item(
+                filename="example.txt", source_item_id=42, retry_document=True)
+        self.assertEqual(len(graph.items), 1)
+        self.assertEqual(graph.items[item], original)
+
+    def test_reconciled_staging_failure_with_history_remains_retryable(self):
+        graph = FakeGraph()
+        audit = AuditLog(graph, SETTINGS, processing_mode="Sequential")
+        first, _ = audit.start_item(filename="example.txt", source_item_id=42)
+        audit.finish_item(first, "Uncertain", "Earlier attempt.")
+        retry, _ = audit.start_item(
+            filename="example.txt", source_item_id=42, retry_document=True)
+        audit.finish_item(
+            retry, "Fail",
+            "Staging failed: Copy verification failed for destination copy; reconcile it")
+        graph.items[retry]["ReconciliationStatus"] = STAGING_RECONCILED
+        graph.items[retry]["ProcessingNotes"] += STAGING_RECONCILIATION_NOTE
+
+        audit.ensure_document_clear(42)
+        self.assertIn("Earlier attempt.", graph.items[retry]["ProcessingNotes"])
 
     def test_unidentified_unresolved_audit_blocks_document_until_reviewed(self):
         for fields in ({"Filename": "old.txt", "ProcessingNotes": "old format"},

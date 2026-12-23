@@ -63,6 +63,28 @@ class AuditDeltaObservationTests(unittest.TestCase):
             self.assertEqual(self.observation.summary(), {"document_issues": {}, "email_issues": {}})
         self.observation.apply([("initial", page([], delta_link="checkpoint"))])
 
+    def test_repeated_next_links_do_not_clear_blockers_or_advance(self):
+        self.observation.apply([("initial", page([record("1", MessageID="message")],
+                                                  delta_link="checkpoint"))])
+        before = self.observation.summary()
+        for links in (("checkpoint",), ("checkpoint", "more")):
+            consumed = []
+
+            def pages():
+                for index, link in enumerate(links):
+                    consumed.append(link)
+                    next_link = links[index + 1] if index + 1 < len(links) else "checkpoint"
+                    yield link, page([record("1", Outcome="Success")], next_link=next_link)
+                consumed.append("unexpected")
+                yield "checkpoint", page([], delta_link="later")
+
+            with self.subTest(links=links), self.assertRaisesRegex(AuditError, "repeats"):
+                self.observation.apply(pages())
+            self.assertEqual(consumed, list(links))
+            self.assertEqual(self.observation.summary(), before)
+        self.observation.apply([("checkpoint", page([], delta_link="checkpoint"))])
+        self.assertEqual(self.observation.summary(), before)
+
     def test_deletion_and_incomplete_fields_fail_without_clearing_prior_blocker(self):
         self.observation.apply([("initial", page([record("1", MessageID="message")],
                                                   delta_link="checkpoint"))])

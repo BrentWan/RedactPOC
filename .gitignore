@@ -2,9 +2,11 @@
 /*
 !/.gitignore
 !/README.txt
+!/Project Notes.md
 !/.vscode/
 !/Redact POC/
 !/Redact Function/
+!/Redact Coordinator/
 
 /.vscode/*
 !/.vscode/extensions.json
@@ -24,6 +26,12 @@
 !/Redact Function/*.py
 !/Redact Function/host.json
 !/Redact Function/requirements.txt
+
+/Redact Coordinator/*
+!/Redact Coordinator/.funcignore
+!/Redact Coordinator/*.py
+!/Redact Coordinator/host.json
+!/Redact Coordinator/requirements.txt
 
 # Exclude credentials, environment-specific configuration and generated files
 # even when a parent directory is allowlisted.

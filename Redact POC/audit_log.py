@@ -20,6 +20,7 @@ STAGING_RECONCILED = "Staging copy removed"
 STAGING_RECONCILIATION_NOTE = (
     "\nReconciliation: unverified staging copy removed; retry authorised."
 )
+DOCUMENT_HISTORY_HEADER = "Document attempt history v1\n"
 
 
 class AuditError(Exception):
@@ -64,6 +65,7 @@ class AuditLog:
         self.person_assessments = {}
         self.person_diagnostics = {}
         self.formula_notes = {}
+        self.document_history = {}
         site = urllib.parse.urlsplit(settings["site_url"])
         target = normalized_url(settings["redaction_runs"]["list_url"])
         base = normalized_url(settings["site_url"])
@@ -215,6 +217,121 @@ class AuditLog:
             raise AuditError("An audit entry is incomplete; reconcile before processing")
         return item["fields"]
 
+    def _document_attempt(self, item, source_item_id, *, exclude_item_id=None):
+        if str(item.get("id")) == str(exclude_item_id):
+            return None
+        fields = self._audit_fields(item)
+        notes = fields.get(self.columns["processing_notes"])
+        match = re.match(
+            r"^Main Server list item ID: ([1-9]\d{0,15})\n", notes) if isinstance(notes, str) else None
+        if (match is None or int(match.group(1)) > 2 ** 53
+                or int(match.group(1)) != source_item_id
+                or fields.get(self.columns["message_id"]) not in (None, "")
+                or not isinstance(fields.get(self.columns["filename"]), str)
+                or not fields[self.columns["filename"]].strip()
+                or fields.get(self.columns["outcome"]) not in OUTCOMES):
+            return None
+        audit_id = str(item["id"])
+        if re.fullmatch(r"[1-9]\d*", audit_id) is None:
+            raise AuditError(f"Audit item ID {audit_id!r} is not numeric; reconcile before retrying")
+        body = self._current_attempt_notes(notes[match.end():])
+        if not body.strip():
+            return None
+        return int(audit_id), fields[self.columns["outcome"]], body
+
+    def _document_attempt_history(self, source_item_id, *, exclude_item_id=None):
+        attempts = []
+        for item in self.graph.pages(self.base + "/items?$expand=fields&$top=200"):
+            attempt = self._document_attempt(
+                item, source_item_id, exclude_item_id=exclude_item_id)
+            if attempt is not None:
+                attempts.append(attempt)
+
+        # SharePoint list item IDs increase with creation order.
+        attempts.sort(key=lambda attempt: attempt[0], reverse=True)
+        return [(str(audit_id), outcome, body) for audit_id, outcome, body in attempts]
+
+    @staticmethod
+    def _current_attempt_notes(notes):
+        if not notes.startswith(DOCUMENT_HISTORY_HEADER):
+            return notes
+
+        reconciliation_suffix = (
+            STAGING_RECONCILIATION_NOTE if notes.endswith(STAGING_RECONCILIATION_NOTE) else "")
+        if reconciliation_suffix:
+            notes = notes[:-len(reconciliation_suffix)]
+        offset = len(DOCUMENT_HISTORY_HEADER)
+
+        def read_line():
+            nonlocal offset
+            end = notes.find("\n", offset)
+            if end < 0:
+                raise AuditError("Document attempt history is malformed; reconcile before retrying")
+            line = notes[offset:end]
+            offset = end + 1
+            return line
+
+        def read_payload(length):
+            nonlocal offset
+            if length > len(notes) - offset:
+                raise AuditError("Document attempt history is malformed; reconcile before retrying")
+            payload = notes[offset:offset + length]
+            offset += length
+            if offset >= len(notes) or notes[offset] != "\n":
+                raise AuditError("Document attempt history is malformed; reconcile before retrying")
+            offset += 1
+            return payload
+
+        def parse_length(value):
+            try:
+                return int(value)
+            except ValueError as error:
+                raise AuditError(
+                    "Document attempt history is malformed; reconcile before retrying") from error
+
+        current_line = re.fullmatch(r"Current attempt notes: (\d+)", read_line())
+        if current_line is None:
+            raise AuditError("Document attempt history is malformed; reconcile before retrying")
+        current_notes = read_payload(parse_length(current_line.group(1)))
+        previous_line = re.fullmatch(r"Previous attempts: (\d+)", read_line())
+        if previous_line is None:
+            raise AuditError("Document attempt history is malformed; reconcile before retrying")
+        count = parse_length(previous_line.group(1))
+        if count > len(notes):
+            raise AuditError("Document attempt history is malformed; reconcile before retrying")
+        for _ in range(count):
+            attempt_line = re.fullmatch(
+                r"Audit item ([1-9]\d*) outcome: (Success|Fail|To Be Checked|Stopped|Uncertain) "
+                r"notes: (\d+)", read_line())
+            if attempt_line is None:
+                raise AuditError("Document attempt history is malformed; reconcile before retrying")
+            read_payload(parse_length(attempt_line.group(3)))
+        if offset != len(notes):
+            raise AuditError("Document attempt history is malformed; reconcile before retrying")
+        return current_notes + reconciliation_suffix
+
+    @staticmethod
+    def _append_document_history(notes, history):
+        if not history:
+            return notes
+        prefix = re.match(r"^(Main Server list item ID: [1-9]\d{0,15}\n)", notes)
+        body = notes[prefix.end():] if prefix else notes
+        identity = prefix.group(1) if prefix else ""
+        previous = []
+        for item_id, outcome, attempt_notes in history:
+            if re.fullmatch(r"[1-9]\d*", str(item_id)) is None:
+                raise AuditError(f"Audit item ID {item_id!r} is not numeric; reconcile before retrying")
+            previous.append(
+                f"Audit item {item_id} outcome: {outcome} notes: {len(attempt_notes)}\n"
+                f"{attempt_notes}\n")
+        formatted = (
+            DOCUMENT_HISTORY_HEADER
+            + f"Current attempt notes: {len(body)}\n{body}\n"
+            + f"Previous attempts: {len(history)}\n"
+            + "".join(previous)
+        )
+        return identity + formatted
+
     def _document_audit_issue(self, item):
         fields = self._audit_fields(item)
         outcome = fields.get(self.columns["outcome"])
@@ -241,6 +358,7 @@ class AuditLog:
                 or int(match.group(1)) > 2 ** 53):
             return {"kind": "unidentified_unresolved_audit", "audit_item_id": item["id"]}
         if resolution:
+            current_attempt = notes[:match.end()] + self._current_attempt_notes(notes[match.end():])
             if (outcome == "Fail"
                     and not isinstance(fields.get(self.columns["estimated_cost"]), bool)
                     and fields.get(self.columns["estimated_cost"]) == 0
@@ -248,7 +366,7 @@ class AuditLog:
                         r"Main Server list item ID: [1-9]\d{0,15}\n"
                         r"Staging failed: Copy verification failed for destination "
                         r"[A-Za-z0-9_-]+; reconcile it"
-                        + re.escape(STAGING_RECONCILIATION_NOTE), notes)):
+                        + re.escape(STAGING_RECONCILIATION_NOTE), current_attempt)):
                 return None
             return {"kind": "invalid_audit_resolution", "audit_item_id": item["id"]}
         return {"kind": "unresolved_document_audit", "audit_item_id": item["id"],
@@ -262,16 +380,27 @@ class AuditLog:
                 issues.append(issue)
         return issues
 
-    def ensure_document_clear(self, source_item_id):
+    def ensure_document_clear(self, source_item_id, *, include_history=False):
         if isinstance(source_item_id, bool) or not isinstance(source_item_id, int) or source_item_id < 1:
             raise AuditError("A positive Main Server ID is required")
-        for issue in self.unresolved_document_audits():
+        history = []
+        for item in self.graph.pages(self.base + "/items?$expand=fields&$top=200"):
+            issue = self._document_audit_issue(item)
+            if issue is None:
+                if include_history:
+                    attempt = self._document_attempt(item, source_item_id)
+                    if attempt is not None:
+                        history.append(attempt)
+                continue
             if issue["kind"] != "unresolved_document_audit":
                 raise AuditError(f"Audit item {issue['audit_item_id']} has an invalid outcome or identity; "
                                  "reconcile before processing")
             if issue["main_server_id"] == source_item_id:
                 raise AuditError(f"Main Server ID {source_item_id} has unresolved audit item {issue['audit_item_id']}; "
                                  "reconcile it before processing")
+        if include_history:
+            history.sort(key=lambda attempt: attempt[0], reverse=True)
+            return [(str(audit_id), outcome, body) for audit_id, outcome, body in history]
 
     def _email_audit_issue(self, item):
         fields = self._audit_fields(item)
@@ -312,18 +441,23 @@ class AuditLog:
             if issue["message_id"] == message_id and not allow_previous:
                 raise AuditError(f"The email has unresolved audit item {audit_id}; reconcile before processing")
 
-    def start_item(self, *, filename=None, source_item_id=None, message_id=None, retry_email=False):
+    def start_item(self, *, filename=None, source_item_id=None, message_id=None,
+                   retry_email=False, retry_document=None):
         with self._start_lock:
             return self._start_item(filename=filename, source_item_id=source_item_id,
-                                    message_id=message_id, retry_email=retry_email)
+                                    message_id=message_id, retry_email=retry_email,
+                                    retry_document=retry_document)
 
-    def _start_item(self, *, filename=None, source_item_id=None, message_id=None, retry_email=False):
+    def _start_item(self, *, filename=None, source_item_id=None, message_id=None,
+                    retry_email=False, retry_document=None):
         if self.processing_mode is None:
             raise AuditError("Processing mode is required to create an audit item")
+        if retry_document is not None and type(retry_document) is not bool:
+            raise AuditError("Document retry flag must be a boolean or None")
         if retry_email and not message_id:
             raise AuditError("Email retry requires a source message ID")
         if message_id:
-            if filename is not None or source_item_id is not None:
+            if filename is not None or source_item_id is not None or retry_document:
                 raise AuditError("An email audit item cannot also be a document")
         else:
             if not filename or not isinstance(source_item_id, int) or isinstance(source_item_id, bool) or source_item_id < 1:
@@ -340,7 +474,10 @@ class AuditLog:
                   "processing_mode": self.processing_mode}
         self._values(values)
         if source_item_id is not None:
-            self.ensure_document_clear(source_item_id)
+            history = self.ensure_document_clear(
+                source_item_id, include_history=retry_document is True) or []
+            values["processing_notes"] = self._append_document_history(notes, history)
+            self._values(values)
         else:
             self.ensure_email_clear(message_id, allow_previous=retry_email)
         if self.enterprise_reference is not None:
@@ -352,6 +489,8 @@ class AuditLog:
                     raise AuditError("Enterprise audit already exists; reconcile before retrying") from error
                 raise
             self.pending[item_id] = source_item_id
+            if source_item_id is not None:
+                self.document_history[item_id] = history
             return item_id, self.enterprise_reference
         if self.prefix is None:
             prefix = self.started_at.strftime("%d%m%Y_%H%M")
@@ -369,11 +508,15 @@ class AuditLog:
                 self.prefix = prefix
                 self.sequence = 1
                 self.pending[item_id] = source_item_id
+                if source_item_id is not None:
+                    self.document_history[item_id] = history
                 return item_id, reference
         reference = f"{self.prefix}_{self.sequence + 1}"
         item_id = self._create(reference, values)
         self.sequence += 1
         self.pending[item_id] = source_item_id
+        if source_item_id is not None:
+            self.document_history[item_id] = history
         return item_id, reference
 
     def recover_pending_document(self, *, item_id, reference, filename, source_item_id):
@@ -391,6 +534,14 @@ class AuditLog:
                                  "processing_notes": self._pending_notes(source_item_id, NOT_STARTED),
                                  "estimated_cost": 0.0, "formulas_present": None,
                                  "ai_confidence": None})
+        plain_notes = expected[self.columns["processing_notes"]]
+        stored_notes = fields.get(self.columns["processing_notes"])
+        history = []
+        if stored_notes != plain_notes:
+            history = self._document_attempt_history(source_item_id, exclude_item_id=item_id)
+            expected[self.columns["processing_notes"]] = self._values({
+                "processing_notes": self._append_document_history(plain_notes, history),
+            })[self.columns["processing_notes"]]
         mode = fields.get(self.columns["processing_mode"])
         if mode not in (None, "", "Sequential", "Parallel", "Manual", "Enterprise"):
             raise AuditError("Audit processing mode cannot be verified; reconcile manually")
@@ -409,6 +560,7 @@ class AuditLog:
         self.versions[item_id] = version
         self.snapshots[item_id] = {**expected, self.columns["outcome"]: fields.get(self.columns["outcome"])}
         self.pending[item_id] = source_item_id
+        self.document_history[item_id] = history
 
     def begin_ai_request(self, item_id):
         if item_id not in self.pending or item_id in self.ai_requests:
@@ -510,6 +662,7 @@ class AuditLog:
             notes += "\n" + self.person_assessments[item_id]
         for diagnostic in self.person_diagnostics.get(item_id, []):
             notes += "\n" + diagnostic
+        notes = self._append_document_history(notes, self.document_history.get(item_id, []))
         return notes
 
     def note_pending(self, item_id, reason):
@@ -557,6 +710,7 @@ class AuditLog:
         del self.pending[item_id]
         del self.versions[item_id]
         del self.snapshots[item_id]
+        self.document_history.pop(item_id, None)
         self.person_assessments.pop(item_id, None)
         self.person_diagnostics.pop(item_id, None)
         self.formula_notes.pop(item_id, None)

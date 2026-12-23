@@ -6,8 +6,10 @@ from prepare_redacted_document import PreparedRedaction
 from queue_ai_document import queue_ai_document
 from reset_poc import ResetError
 from route_held_document import route_held_document, route_redacted_output
+from stage_documents import _RetryPermit
 from test_run_poc import LISTS, RULES
-from test_stage_documents import COLUMNS, LIBRARIES as BASE_LIBRARIES, SOURCE, FakeAudit, FakeGraph
+from test_stage_documents import (COLUMNS, LIBRARIES as BASE_LIBRARIES, SOURCE, FakeAudit, FakeGraph,
+                                  assert_source_note)
 from working_metadata import AI_QUEUE_NOTE, REDACTED_COPY_NOTE, TRANSFORMED_COPY_NOTE
 
 
@@ -38,7 +40,7 @@ class RoutingTests(unittest.TestCase):
         self.source_note = HELD["reason"]
         self.fail_delete = False
 
-    def route(self):
+    def route(self, source=SOURCE):
         request = self.graph.request
 
         def graph_request(path, method="GET", body=None, etag=None):
@@ -68,7 +70,7 @@ class RoutingTests(unittest.TestCase):
              patch("route_held_document.ensure_folder_path", return_value="folder") as folder, \
              patch("route_held_document.copy_item", return_value="target") as copy:
             result = route_held_document(self.graph, None, self.audit, "site", LIBRARIES,
-                                         COLUMNS, WORKING_COLUMNS, SOURCE, HELD)
+                                         COLUMNS, WORKING_COLUMNS, source, HELD)
         return result, folder, copy
 
     def test_routes_copy_and_records_source_and_audit(self):
@@ -82,9 +84,19 @@ class RoutingTests(unittest.TestCase):
         deletes = [call for call in self.graph.calls if call[1] == "DELETE"]
         self.assertEqual(deletes, [("/drives/working-drive/items/copy", "DELETE", None, "work-version")])
         self.assertEqual(self.graph.fields["Status"], "No")
-        self.assertEqual(self.graph.fields["Notes"], HELD["reason"])
+        assert_source_note(self, self.graph.fields["Notes"], HELD["run_reference"],
+                           "Uncertain", HELD["reason"])
         self.assertTrue(self.graph.fields["Date"])
         self.assertEqual(self.audit.finished, [("audit-id", "Uncertain", HELD["reason"])])
+
+    def test_retry_uses_separate_uncertain_folder(self):
+        permit = _RetryPermit(42, "file-version", "list-version", "old", "old-version", "a" * 32)
+        source = {**SOURCE, "expected_status": "No", "_retry_permit": permit}
+        self.graph.fields["Status"] = "No"
+        result, folder, _ = self.route(source)
+        folder.assert_called_once_with(
+            self.graph, "uncertain-drive", ("__RedactIT_Retry_" + "a" * 32, *SOURCE["folders"]))
+        self.assertEqual(result["destination_key"], "uncertain")
 
     def test_changed_reason_does_not_copy_or_delete(self):
         self.source_note = "different"
@@ -265,6 +277,8 @@ class RedactedReviewRoutingTests(unittest.TestCase):
                           if call.kwargs.get("method") == "DELETE"],
                          ["output-version", "queue-version"])
         mark.assert_called_once()
+        self.assertEqual(mark.call_args.kwargs,
+                         {"reference": self.queued["run_reference"], "outcome": "To Be Checked"})
 
     def test_verified_redacted_output_uses_rule_selected_library(self):
         key = "library:medical review"
@@ -284,6 +298,7 @@ class RedactedReviewRoutingTests(unittest.TestCase):
         self.assertEqual(result["status"], "success")
         self.assertEqual(self.audit.finished[0][1], "Success")
         mark.assert_called_once()
+        self.assertEqual(mark.call_args.kwargs, {"reference": self.queued["run_reference"]})
 
     def test_verified_cid_transformation_completes_without_claiming_name_redaction(self):
         self.libraries["processed"] = self.libraries["to_be_checked"]
@@ -301,6 +316,13 @@ class RedactedReviewRoutingTests(unittest.TestCase):
             route_redacted_output(self.graph, Mock(), self.downloader, self.audit, "site",
                                   self.libraries, COLUMNS, self.columns, SOURCE, self.queued,
                                   self.evaluation, self.prepared, self.saved, destination_key="processed")
+
+    def test_missing_run_reference_is_rejected_before_handoff(self):
+        self.queued.pop("run_reference")
+        with self.assertRaisesRegex(ResetError, "run reference"):
+            self.route()
+        self.graph.request.assert_not_called()
+        self.assertEqual(self.audit.finished, [])
 
     def test_poc_redacted_output_completes_without_label_extraction(self):
         self.libraries["processed"] = self.libraries["to_be_checked"]

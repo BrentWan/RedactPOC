@@ -134,6 +134,30 @@ class ClassifyPdfTests(unittest.TestCase):
         facts, _ = self.classify(result)
         self.assertEqual(facts["existing_assessment"]["existing_resident_matches"], ["current resident"])
 
+    def test_unlinked_su_does_not_override_identified_medical_association(self):
+        medical = {**RULES[2], "Review Condition": "Current and former staff and residents"}
+        result = response([{"page": 1, "text": "Current Staff takes medication. The SU was present."}],
+                          medical=True, complete=False)
+        body = json.loads(result["output"][0]["content"][0]["text"])
+        body["existing_staff_matches"] = ["Current Staff"]
+        body["medical_person_association"] = "associated"
+        body["person_uncertainties"] = [{
+            "mention": "SU", "possible_reference_person": None, "reason": "ambiguous_reference"}]
+        result["output"][0]["content"][0]["text"] = json.dumps(model_response_facts(body))
+        resolution = {"people_complete": True, "person_uncertainties": [],
+                      "person_recheck": {"SU": "not_reference_person"}, "ai_confidence": 80}
+        encoded = lambda value: io.BytesIO(json.dumps(value).encode())
+        recheck = {"status": "completed", "output": [{"content": [{
+            "type": "output_text", "text": json.dumps(resolution)}]}]}
+        with patch.dict("os.environ", {"PDF_TEST_KEY": "key"}), \
+             patch("urllib.request.urlopen", side_effect=[encoded(result), encoded(recheck)]):
+            facts, _ = recheck_person_matches(
+                lambda candidates: pdf_document.classify_pdf(
+                    SETTINGS, [medical, RULES[3]], LISTS, b"%PDF-data", recheck_people=candidates),
+                lambda: None)
+        self.assertIn("rechecked against document context", facts["person_recheck_note"])
+        self.assertEqual(decide_content([medical, RULES[3]], LISTS, facts)[0], "to_be_checked")
+
     def test_pdf_current_only_match_keeps_medical_review_association(self):
         medical = {**RULES[2], "Review Condition": "Current and former staff and residents"}
         result = response([{"page": 1, "text": "Current Resident medical record."}],
@@ -377,6 +401,75 @@ class ClassifyPdfTests(unittest.TestCase):
                     SETTINGS, RULES, LISTS, b"%PDF-data", recheck_people=candidates),
                 lambda: None)
         self.assertEqual(send.call_count, 1)
+
+    def test_pdf_rechecks_unsupported_alias_claim_against_original(self):
+        first = response([{"page": 1, "text": "The SU requested support."}], complete=False)
+        body = json.loads(first["output"][0]["content"][0]["text"])
+        body["person_uncertainties"] = [{
+            "mention": None, "possible_reference_person": "Jane Example", "reason": "possible_alias"}]
+        first["output"][0]["content"][0]["text"] = json.dumps(body)
+
+        for answer, complete, expected in (
+                ("no_supported_link", True, "ready"),
+                ("uncertain", True, "held"),
+                ("no_supported_link", False, "held"),
+                (None, True, "held")):
+            retry = {"people_complete": complete,
+                     "person_uncertainties": [] if complete else [{
+                         "mention": None, "possible_reference_person": None,
+                         "reason": "unreadable_content"}],
+                     "person_recheck": {}, "ai_confidence": 80}
+            if answer is not None:
+                retry["unidentified_reference_checks"] = {"Jane Example": answer}
+            result = {"model": MODEL, "usage": USAGE, "status": "completed",
+                      "output": [{"content": [{"type": "output_text", "text": json.dumps(retry)}]}]}
+            costs = []
+            with self.subTest(answer=answer, complete=complete), \
+                 patch.dict("os.environ", {"PDF_TEST_KEY": "key"}), \
+                 patch("urllib.request.urlopen", side_effect=[
+                     io.BytesIO(json.dumps(first).encode()), io.BytesIO(json.dumps(result).encode())]) as send:
+                invoke = lambda: recheck_person_matches(
+                    lambda candidates: pdf_document.classify_pdf(
+                        SETTINGS, RULES, LISTS, b"%PDF-data", recheck_people=candidates,
+                        on_usage=lambda usage, model: costs.append((usage, model))),
+                    lambda: None)
+                if expected == "ready":
+                    facts, _ = invoke()
+                    self.assertEqual(decide_content(RULES, LISTS, facts)[0], "ready")
+                    self.assertIn("rechecked", facts["person_recheck_note"])
+                else:
+                    with self.assertRaises(PocError):
+                        invoke()
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(costs, [(USAGE, MODEL), (USAGE, MODEL)])
+                payload = json.loads(send.call_args_list[1].args[0].data)
+                content = payload["input"][0]["content"]
+                self.assertEqual(json.loads(content[0]["text"])["unidentified_reference_people"],
+                                 ["Jane Example"])
+                self.assertEqual(base64.b64decode(content[1]["file_data"].split(",", 1)[1]), b"%PDF-data")
+
+    def test_pdf_alias_recheck_preserves_exact_listed_person(self):
+        first = response([{"page": 1, "text": "Jane Example attended and the SU requested support."}],
+                         people=["Jane Example"], complete=False,
+                         subject="listed_person", primary="Jane Example")
+        body = json.loads(first["output"][0]["content"][0]["text"])
+        body["person_uncertainties"] = [{
+            "mention": None, "possible_reference_person": "Jane Example", "reason": "possible_alias"}]
+        first["output"][0]["content"][0]["text"] = json.dumps(body)
+        retry = {"people_complete": True, "person_uncertainties": [], "person_recheck": {},
+                 "unidentified_reference_checks": {"Jane Example": "no_supported_link"},
+                 "ai_confidence": 80}
+        result = {"status": "completed", "output": [{"content": [{
+            "type": "output_text", "text": json.dumps(retry)}]}]}
+        with patch.dict("os.environ", {"PDF_TEST_KEY": "key"}), \
+             patch("urllib.request.urlopen", side_effect=[
+                 io.BytesIO(json.dumps(first).encode()), io.BytesIO(json.dumps(result).encode())]):
+            facts, _ = recheck_person_matches(
+                lambda candidates: pdf_document.classify_pdf(
+                    SETTINGS, RULES, LISTS, b"%PDF-data", recheck_people=candidates),
+                lambda: None)
+        self.assertEqual(decide_content(RULES, LISTS, facts)[:2],
+                         ("ready_after_redaction", ["jane example"]))
 
     def test_pdf_rechecks_untranscribed_generic_reference_and_rejects_malformed_reference(self):
         first = response([{"page": 1, "text": "A report was received."}], complete=False)

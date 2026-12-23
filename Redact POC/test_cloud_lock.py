@@ -1,11 +1,111 @@
 import unittest
+import json
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from azure.core import MatchConditions
+from azure.core.credentials import AzureSasCredential
 from azure.core.exceptions import AzureError, ResourceExistsError
+from azure.core.pipeline.transport import HttpResponse, HttpTransport
+from azure.core.utils import CaseInsensitiveDict
+from azure.storage.blob import BlobClient
 
 from cloud_lock import CloudRunLock
 from reset_poc import ResetError
+
+
+class MemoryCohort:
+    def __init__(self):
+        self.data = None
+        self.etag = '"cohort-1"'
+
+    def upload_blob(self, data, *, overwrite):
+        if self.data is not None or overwrite:
+            raise AzureError("unexpected overwrite")
+        self.data = data
+
+    def get_blob_properties(self):
+        if self.data is None:
+            raise AzureError("missing")
+        return SimpleNamespace(etag=self.etag)
+
+    def download_blob(self, *, etag, match_condition):
+        if etag != self.etag or match_condition != MatchConditions.IfNotModified:
+            raise AzureError("stale")
+        return SimpleNamespace(readall=lambda: self.data)
+
+    def delete_blob(self, *, etag, match_condition):
+        if etag != self.etag or match_condition != MatchConditions.IfNotModified:
+            raise AzureError("stale")
+        self.data = None
+
+    def exists(self):
+        return self.data is not None
+
+
+class BlobResponse(HttpResponse):
+    def __init__(self, request, status, body=b"", headers=None):
+        super().__init__(request, None)
+        self.status_code = status
+        self.headers = CaseInsensitiveDict(headers or {})
+        self.content_type = self.headers.get("Content-Type", "application/octet-stream")
+        self._body = body
+
+    def body(self):
+        return self._body
+
+    def stream_download(self, pipeline, **kwargs):
+        response = self
+
+        class Stream:
+            content_length = len(response._body)
+
+            def __init__(self):
+                self.response = response
+
+            def __iter__(self):
+                yield response._body
+
+        return Stream()
+
+
+class BlobTransport(HttpTransport):
+    def __init__(self):
+        self.data = None
+        self.requests = []
+
+    def send(self, request, **kwargs):
+        self.requests.append(request)
+        headers = {"ETag": '"v1"', "Last-Modified": "Mon, 21 Dec 2026 12:00:00 GMT",
+                   "x-ms-blob-type": "BlockBlob"}
+        if request.method == "PUT":
+            self.data = request.body
+            return BlobResponse(request, 201, headers=headers)
+        if request.method == "HEAD":
+            if self.data is None:
+                return BlobResponse(request, 404, headers={"x-ms-error-code": "BlobNotFound"})
+            return BlobResponse(request, 200, headers={**headers, "Content-Length": str(len(self.data))})
+        if request.method == "GET":
+            if request.headers.get("If-Match") != '"v1"':
+                raise AssertionError("Cohort download must be conditional")
+            return BlobResponse(request, 206, body=self.data,
+                                headers={**headers, "Content-Length": str(len(self.data)),
+                                         "Content-Range": f"bytes 0-{len(self.data) - 1}/{len(self.data)}"})
+        if request.method == "DELETE":
+            if request.headers.get("If-Match") != '"v1"':
+                raise AssertionError("Cohort deletion must be conditional")
+            self.data = None
+            return BlobResponse(request, 202)
+        raise AssertionError(request.method)
+
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    def __exit__(self, *args):
+        self.close()
 
 
 class CloudRunLockTests(unittest.TestCase):
@@ -15,6 +115,111 @@ class CloudRunLockTests(unittest.TestCase):
         self.lease = self.blob.acquire_lease.return_value
         self.blob.get_blob_properties.return_value = SimpleNamespace(metadata={})
         self.lock = CloudRunLock(self.container, self.blob)
+
+    def _batch_fixture(self):
+        properties = SimpleNamespace(metadata={"other": "keep"})
+        self.blob.get_blob_properties.return_value = properties
+        self.blob.set_blob_metadata.side_effect = lambda value, lease: setattr(properties, "metadata", value)
+        cohort = MemoryCohort()
+        self.container.get_blob_client.return_value = cohort
+        return properties, cohort
+
+    def test_batch_cohort_survives_deferral_and_handles_50000_items(self):
+        properties, cohort = self._batch_fixture()
+        payload = json.dumps([["document", i] for i in range(1, 50001)]).encode()
+        self.lock.allow_batch_resume()
+        with self.lock:
+            state = self.lock.begin_batch(payload)
+            self.lock.advance_batch(state["run_id"], 25000)
+        self.assertEqual(properties.metadata["batch_cursor"], "25000")
+        self.assertEqual(cohort.data, payload)
+
+        resumed = CloudRunLock(self.container, self.blob)
+        resumed.allow_batch_resume()
+        with resumed:
+            state = resumed.batch_state()
+            self.assertEqual((state["cursor"], state["data"]), (25000, payload))
+            resumed.advance_batch(state["run_id"], 50000)
+            resumed.finish_batch(state["run_id"], 50000)
+        self.assertIsNone(cohort.data)
+        self.assertEqual(properties.metadata, {"other": "keep"})
+
+    def test_batch_cohort_uses_conditional_blob_sdk_reads_and_delete(self):
+        self._batch_fixture()
+        transport = BlobTransport()
+        client = BlobClient("https://fictional.blob.core.windows.net", "container", "batch.json",
+                            credential=AzureSasCredential("sig=fictional"),
+                            transport=transport, retry_total=0)
+        self.container.get_blob_client.return_value = client
+        self.lock.allow_batch_resume()
+        with self.lock:
+            state = self.lock.begin_batch(b"cohort")
+            self.lock.advance_batch(state["run_id"], 1)
+            self.lock.finish_batch(state["run_id"], 1)
+        self.assertIsNone(transport.data)
+        self.assertTrue(any(request.method == "GET" for request in transport.requests))
+        self.assertTrue(any(request.method == "DELETE" for request in transport.requests))
+
+    def test_pending_batch_blocks_other_lock_users_without_stranding_lease(self):
+        properties, _ = self._batch_fixture()
+        self.lock.allow_batch_resume()
+        with self.lock:
+            self.lock.begin_batch(b"cohort")
+        self.lease.release.reset_mock()
+        other = CloudRunLock(self.container, self.blob)
+        with self.assertRaisesRegex(ResetError, "batch is pending"):
+            with other:
+                self.fail("An unrelated operation must not start")
+        self.lease.release.assert_called_once()
+        self.assertIn("batch_run_id", properties.metadata)
+
+    def test_corrupted_or_incomplete_batch_state_retains_lock(self):
+        properties, cohort = self._batch_fixture()
+        self.lock.allow_batch_resume()
+        with self.lock:
+            self.lock.begin_batch(b"cohort")
+        self.lease.release.reset_mock()
+        cohort.data = b"changed"
+        resumed = CloudRunLock(self.container, self.blob)
+        resumed.allow_batch_resume()
+        with self.assertRaisesRegex(ResetError, "digest"):
+            with resumed:
+                resumed.batch_state()
+        self.lease.release.assert_not_called()
+        del properties.metadata["batch_digest"]
+        other = CloudRunLock(self.container, self.blob)
+        other.allow_batch_resume()
+        with self.assertRaisesRegex(ResetError, "incomplete"):
+            with other:
+                other.batch_state()
+
+    def test_uncertain_progress_write_retains_lock_even_if_caught(self):
+        properties, _ = self._batch_fixture()
+        self.lock.allow_batch_resume()
+        with self.assertRaisesRegex(ResetError, "unverified"):
+            with self.lock:
+                state = self.lock.begin_batch(b"cohort")
+
+                def write_then_fail(value, lease):
+                    properties.metadata = value
+                    raise AzureError("response lost")
+
+                self.blob.set_blob_metadata.side_effect = write_then_fail
+                with self.assertRaisesRegex(ResetError, "could not be saved"):
+                    self.lock.advance_batch(state["run_id"], 1)
+        self.lease.release.assert_not_called()
+
+    def test_invalid_or_reversed_batch_progress_is_rejected(self):
+        self._batch_fixture()
+        self.lock.allow_batch_resume()
+        with self.lock:
+            state = self.lock.begin_batch(b"cohort")
+            self.lock.advance_batch(state["run_id"], 2)
+            for value in (True, -1, 1):
+                with self.subTest(cursor=value), self.assertRaises(ResetError):
+                    self.lock.advance_batch(state["run_id"], value)
+            with self.assertRaisesRegex(ResetError, "identity"):
+                self.lock.advance_batch("b" * 32, 3)
 
     def test_existing_lock_blob_is_leased_and_released_after_success(self):
         self.container.create_container.side_effect = ResourceExistsError("exists")

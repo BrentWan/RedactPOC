@@ -28,6 +28,8 @@ RETRYABLE_VALIDATION_ERRORS = {
         "contradictory person-match diagnostics",
     "Model medical uncertainty diagnostic is invalid: unexpected scope medical_status":
         "unexpected medical-status uncertainty scope",
+    "Model primary subject is missing for a listed person":
+        "listed primary subject missing from model assessment",
 }
 
 

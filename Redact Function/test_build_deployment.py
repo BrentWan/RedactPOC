@@ -48,6 +48,42 @@ class DeploymentBuildTests(unittest.TestCase):
                 build(target)
             self.assertEqual(marker.read_text(encoding="utf-8"), "unchanged")
 
+    def test_build_uses_explicit_environment_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings_path = root / "client-settings.json"
+            settings_path.write_text(json.dumps({
+                "auth": {"client_secret_env_var": "CLIENT_SECRET"},
+                "site_url": "https://example.invalid/client",
+                "email": {"shared_mailbox": "client@example.invalid"},
+            }), encoding="utf-8")
+            target = root / "deployment"
+            subprocess.run([sys.executable, str(Path(__file__).with_name("build_deployment.py")),
+                            str(target), "--settings", str(settings_path)],
+                           check=True, capture_output=True, text=True)
+            settings = json.loads((target / "sharepoint-settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(settings, {
+                "auth": {"method": "managed_identity"},
+                "site_url": "https://example.invalid/client",
+                "email": {"shared_mailbox": "client@example.invalid"},
+            })
+
+    def test_missing_explicit_settings_does_not_fall_back_to_local(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            target = root / "deployment"
+            with self.assertRaisesRegex(ValueError, "SharePoint settings"):
+                build(target, settings_path=root / "missing.json")
+            self.assertFalse(target.exists())
+
+    def test_vscode_refresh_rejects_explicit_environment_settings(self):
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("build_deployment.py")),
+             "--refresh-vscode", "--settings", "client-settings.json"],
+            capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--settings cannot be used with --refresh-vscode", result.stderr)
+
     def test_vscode_refresh_rebuilds_staging_and_excludes_secrets(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "deployment"

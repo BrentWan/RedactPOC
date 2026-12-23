@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass
 
 from azure.core import MatchConditions
@@ -11,6 +12,7 @@ from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
 from azure.data.tables import UpdateMode
 
 from enterprise_identity import enterprise_job_id
+from run_poc import restore_snapshot
 
 
 class EnterpriseStorageError(Exception):
@@ -48,6 +50,16 @@ def _json(value):
 
 def _job_keys(run_id, job_id):
     return f"{_run_id(run_id)}-{_digest(job_id)[:2]}", job_id
+
+
+def _table_continuation(value):
+    if value is None:
+        return None
+    if (not isinstance(value, dict) or set(value) != {"PartitionKey", "RowKey"}
+            or any(item is not None and not isinstance(item, str) for item in value.values())
+            or not any(value.values())):
+        raise EnterpriseStorageError("Invalid Table continuation; reconcile")
+    return dict(value)
 
 
 def decode_work_message(content):
@@ -90,6 +102,13 @@ def _source(kind, source):
     else:
         source_id = source["message_id"]
     return source_id, {**source, "folders": tuple(folders)}
+
+
+def _source_payload(source):
+    payload = _json(source)
+    if len(payload.encode("utf-16-le")) > 60000:
+        raise EnterpriseStorageError("The source metadata is too large for a table entity")
+    return payload
 
 
 class EnterpriseStorage:
@@ -135,9 +154,7 @@ class EnterpriseStorage:
         actual_id, normalised = _source(kind, source)
         if not isinstance(source_id, str) or source_id != actual_id:
             raise EnterpriseStorageError("The source identity does not match")
-        payload = _json(normalised)
-        if len(payload.encode("utf-16-le")) > 60000:
-            raise EnterpriseStorageError("The source metadata is too large for a table entity")
+        payload = _source_payload(normalised)
         job_id = enterprise_job_id(kind, source_id)
         partition, row = _job_keys(run_id, job_id)
         entity = {"PartitionKey": partition, "RowKey": row, "run_id": run_id,
@@ -155,7 +172,8 @@ class EnterpriseStorage:
                 if actual["state"] == "reconciliation":
                     break
                 updated = dict(actual)
-                updated.update(state="reconciliation", claim_token="", prior_state=actual["state"])
+                updated.update(state="reconciliation", claim_token="", prior_state=actual["state"],
+                               reconciliation_reason="metadata_conflict")
                 try:
                     self._replace(actual, updated)
                     break
@@ -165,6 +183,32 @@ class EnterpriseStorage:
                             "Conflicting job changed repeatedly; stop and reconcile") from None
             raise EnterpriseStorageError("Conflicting job metadata; stop and reconcile") from None
         return job_id
+
+    def stage_discovered_batch(self, run_id, *, snapshot_digest, entries, max_items):
+        """Stage a bounded set of supplied sources without publishing or declaring discovery complete."""
+        _run_id(run_id)
+        _digest(snapshot_digest)
+        if (isinstance(max_items, bool) or not isinstance(max_items, int) or not 1 <= max_items <= 1000
+                or not isinstance(entries, (list, tuple)) or len(entries) > max_items):
+            raise EnterpriseStorageError("A bounded discovery batch of at most 1000 items is required")
+        prepared = []
+        seen = set()
+        for entry in entries:
+            if not isinstance(entry, dict) or set(entry) != {"kind", "source"}:
+                raise EnterpriseStorageError("The discovery entry is invalid")
+            kind = entry["kind"]
+            source_id, normalised = _source(kind, entry["source"])
+            identity = (kind, source_id)
+            if identity in seen:
+                raise EnterpriseStorageError("The discovery batch contains duplicate identities")
+            seen.add(identity)
+            captured = deepcopy(normalised)
+            _source_payload(captured)
+            prepared.append((kind, source_id, captured))
+        restore_snapshot(self.read_snapshot(run_id, snapshot_digest))
+        for kind, source_id, source in prepared:
+            self.create_job(run_id, kind, source_id, source, snapshot_digest)
+        return {"observed": len(prepared)}
 
     def publish(self, run_id, job_id):
         partition, row = _job_keys(run_id, job_id)
@@ -191,6 +235,137 @@ class EnterpriseStorage:
                 self._enqueue(run_id, job_id)
                 published += 1
         return published
+
+    def republish_pending_batch(self, run_id, *, max_messages, max_partitions, continuation=None):
+        """Bound one rescan; its continuation does not establish run completeness."""
+        _run_id(run_id)
+        if (isinstance(max_messages, bool) or not isinstance(max_messages, int) or max_messages < 1
+                or isinstance(max_partitions, bool) or not isinstance(max_partitions, int)
+                or not 1 <= max_partitions <= 256):
+            raise EnterpriseStorageError("Positive message and partition limits are required")
+        shard, after = 0, None
+        if continuation is not None:
+            if (not isinstance(continuation, dict)
+                    or set(continuation) != {"run_id", "shard", "after"}
+                    or continuation["run_id"] != run_id):
+                raise EnterpriseStorageError("Invalid republication continuation")
+            shard, after = continuation["shard"], continuation["after"]
+            if isinstance(shard, bool) or not isinstance(shard, int) or not 0 <= shard < 256:
+                raise EnterpriseStorageError("Invalid republication continuation")
+            if after is not None:
+                _digest(after)
+                if after[:2] != f"{shard:02x}":
+                    raise EnterpriseStorageError("Invalid republication continuation")
+
+        published = 0
+        partitions = 0
+        while shard < 256 and partitions < max_partitions:
+            partition = f"{run_id}-{shard:02x}"
+            last = after or ""
+            entities = self.table.query_entities(
+                "PartitionKey eq @partition and state eq @state and RowKey gt @after",
+                parameters={"partition": partition, "state": "pending", "after": last},
+                results_per_page=min(max_messages, 1000))
+            partitions += 1
+            for entity in entities:
+                job_id = entity.get("RowKey")
+                if entity.get("PartitionKey") != partition:
+                    raise EnterpriseStorageError("Unexpected republication partition; reconcile")
+                self._validate_entity(entity, run_id, job_id)
+                if job_id <= last:
+                    raise EnterpriseStorageError("Invalid republication ordering; reconcile")
+                last = job_id
+                if entity["state"] != "pending":
+                    continue
+                self._enqueue(run_id, job_id)
+                published += 1
+                if published == max_messages:
+                    return {"published": published, "partitions_queried": partitions,
+                            "continuation": {"run_id": run_id, "shard": shard, "after": job_id}}
+            shard += 1
+            after = None
+        next_cursor = None if shard == 256 else {"run_id": run_id, "shard": shard, "after": None}
+        return {"published": published, "partitions_queried": partitions, "continuation": next_cursor}
+
+    def republish_pending_page(self, run_id, *, max_messages, continuation=None):
+        """Process at most one Table service page; a cursor is not proof of completion."""
+        ready, next_cursor = self._read_job_page(run_id, "pending", max_messages, continuation)
+        for job_id in ready:
+            self._enqueue(run_id, job_id)
+        return {"published": len(ready), "pages_queried": 1, "continuation": next_cursor}
+
+    def observe_investigation_page(self, run_id, *, state, max_items, continuation=None):
+        """List references for investigation, not authorization or completion."""
+        if state not in ("claimed", "held", "reconciliation"):
+            raise EnterpriseStorageError("An investigable job state is required")
+        job_ids, next_cursor = self._read_job_page(run_id, state, max_items, continuation)
+        return {"job_ids": job_ids, "pages_queried": 1, "continuation": next_cursor}
+
+    def _read_job_page(self, run_id, state, page_size, continuation):
+        _run_id(run_id)
+        if (isinstance(page_size, bool) or not isinstance(page_size, int)
+                or not 1 <= page_size <= 1000):
+            raise EnterpriseStorageError("A page limit between 1 and 1000 is required")
+        shard, token, last = 0, None, None
+        if continuation is not None:
+            keys = {"run_id", "shard", "table_token", "last", "page_size"}
+            if state != "pending":
+                keys.add("state")
+            if (not isinstance(continuation, dict)
+                    or set(continuation) != keys
+                    or continuation["run_id"] != run_id or isinstance(continuation["page_size"], bool)
+                    or not isinstance(continuation["page_size"], int)
+                    or continuation["page_size"] != page_size
+                    or (state != "pending" and continuation["state"] != state)):
+                raise EnterpriseStorageError("Invalid page continuation")
+            shard, token, last = continuation["shard"], _table_continuation(continuation["table_token"]), \
+                continuation["last"]
+            if isinstance(shard, bool) or not isinstance(shard, int) or not 0 <= shard < 256:
+                raise EnterpriseStorageError("Invalid page continuation")
+            if last is not None:
+                _digest(last)
+                if last[:2] != f"{shard:02x}":
+                    raise EnterpriseStorageError("Invalid page continuation")
+            if token is None and last is not None:
+                raise EnterpriseStorageError("Invalid page continuation")
+
+        partition = f"{run_id}-{shard:02x}"
+        pages = self.table.query_entities(
+            "PartitionKey eq @partition and state eq @state",
+            parameters={"partition": partition, "state": state},
+            results_per_page=page_size).by_page(continuation_token=token)
+        try:
+            page = next(pages)
+        except StopIteration as error:
+            raise EnterpriseStorageError("Table query returned no page; reconcile") from error
+        next_token = _table_continuation(pages.continuation_token)
+        if next_token is not None and next_token == token:
+            raise EnterpriseStorageError("Table continuation did not advance; reconcile")
+        ready = []
+        seen_last = last or ""
+        count = 0
+        for entity in page:
+            count += 1
+            if count > page_size:
+                raise EnterpriseStorageError("Table page exceeded the requested limit; reconcile")
+            job_id = entity.get("RowKey")
+            if entity.get("PartitionKey") != partition:
+                raise EnterpriseStorageError("Unexpected job page partition; reconcile")
+            self._validate_entity(entity, run_id, job_id)
+            if job_id <= seen_last:
+                raise EnterpriseStorageError("Invalid job page ordering; reconcile")
+            seen_last = job_id
+            if entity["state"] == state:
+                ready.append(job_id)
+        if next_token is None:
+            shard += 1
+            seen_last = ""
+        next_cursor = None if shard == 256 else {
+            "run_id": run_id, "shard": shard, "table_token": next_token,
+            "last": seen_last or None, "page_size": page_size}
+        if next_cursor is not None and state != "pending":
+            next_cursor["state"] = state
+        return ready, next_cursor
 
     def _enqueue(self, run_id, job_id):
         self.queue.send_message(_json({"run_id": run_id, "job_id": job_id}), time_to_live=-1)
@@ -222,7 +397,8 @@ class EnterpriseStorage:
             raise EnterpriseStorageError("The outcome must be completed or held")
         if (processing_status is not None
                 and (not isinstance(processing_status, str)
-                     or re.fullmatch(r"[a-z][a-z_]{0,79}", processing_status) is None)):
+                     or re.fullmatch(r"[a-z][a-z_]{0,79}", processing_status) is None
+                     or (outcome == "completed") != (processing_status == "success"))):
             raise EnterpriseStorageError("The processing status is invalid")
         partition, row = _job_keys(claim.run_id, claim.job_id)
         entity = self.table.get_entity(partition_key=partition, row_key=row)
@@ -237,6 +413,27 @@ class EnterpriseStorage:
             self._replace(entity, updated)
         except ResourceModifiedError as error:
             raise EnterpriseStorageError("The job changed before completion; reconcile") from error
+
+    def quarantine_failed_claim(self, claim, *, reason="processor_failure"):
+        if reason not in ("processor_failure", "snapshot_failure"):
+            raise EnterpriseStorageError("The quarantine reason is invalid")
+        partition, row = _job_keys(claim.run_id, claim.job_id)
+        entity = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(entity, claim.run_id, claim.job_id)
+        if entity["state"] != "claimed" or entity["claim_token"] != claim.token:
+            raise EnterpriseStorageError("The claim is no longer valid; reconcile")
+        updated = dict(entity)
+        updated.update(state="reconciliation", claim_token="", prior_state="claimed",
+                       reconciliation_reason=reason)
+        try:
+            self._replace(entity, updated)
+        except ResourceModifiedError as error:
+            raise EnterpriseStorageError("The job changed before quarantine; reconcile") from error
+        actual = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(actual, claim.run_id, claim.job_id)
+        if (actual["state"] != "reconciliation" or actual.get("prior_state") != "claimed"
+                or actual.get("reconciliation_reason") != reason):
+            raise EnterpriseStorageError("The quarantine could not be verified; reconcile")
 
     def verify_finished(self, run_id, job_id, *, outcome, processing_status):
         if (outcome not in ("completed", "held") or not isinstance(processing_status, str)
@@ -254,6 +451,45 @@ class EnterpriseStorage:
         partition, row = _job_keys(run_id, job_id)
         entity = self.table.get_entity(partition_key=partition, row_key=row)
         self._validate_entity(entity, run_id, job_id)
+        result = {"state": entity["state"], "processing_status": self._terminal_status(entity)}
+        if entity["state"] == "reconciliation":
+            prior = entity.get("prior_state")
+            reason = entity.get("reconciliation_reason")
+            if (prior not in (None, "pending", "claimed", "completed", "held")
+                    or reason not in (None, "metadata_conflict", "processor_failure", "snapshot_failure")
+                    or (reason in ("processor_failure", "snapshot_failure")
+                        and prior not in (None, "claimed"))):
+                raise EnterpriseStorageError("The reconciliation details are invalid; reconcile")
+            result["reconciliation"] = {"prior_state": prior, "reason": reason}
+        return result
+
+    def observe_run_inventory(self, run_id):
+        """Count observed job states without authorizing completion or recovery."""
+        _run_id(run_id)
+        counts = {"pending": 0, "claimed": 0, "completed": 0, "held": 0, "reconciliation": 0}
+        missing_status = 0
+        for shard in range(256):
+            partition = f"{run_id}-{shard:02x}"
+            seen = set()
+            entities = self.table.query_entities(
+                "PartitionKey eq @partition", parameters={"partition": partition})
+            for entity in entities:
+                if entity.get("PartitionKey") != partition:
+                    raise EnterpriseStorageError("The inventory returned an unexpected partition; reconcile")
+                job_id = entity.get("RowKey")
+                self._validate_entity(entity, run_id, job_id)
+                if job_id in seen:
+                    raise EnterpriseStorageError("Duplicate job in inventory; reconcile")
+                seen.add(job_id)
+                status = self._terminal_status(entity)
+                state = entity["state"]
+                counts[state] += 1
+                if state in ("completed", "held") and status is None:
+                    missing_status += 1
+        return {"state_counts": counts, "terminal_without_processing_status": missing_status}
+
+    @staticmethod
+    def _terminal_status(entity):
         state = entity["state"]
         status = None
         if state in ("completed", "held") and "processing_status" in entity:
@@ -261,7 +497,7 @@ class EnterpriseStorage:
             if (not isinstance(status, str) or re.fullmatch(r"[a-z][a-z_]{0,79}", status) is None
                     or (state == "completed") != (status == "success")):
                 raise EnterpriseStorageError("The recorded job result is invalid; reconcile")
-        return {"state": state, "processing_status": status}
+        return status
 
     @staticmethod
     def _validate_entity(entity, run_id, job_id):
