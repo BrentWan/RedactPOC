@@ -300,6 +300,130 @@ class StorageTimestampTests(LifecycleBase):
             end_shard=int(self.first[:2], 16) + 1)["jobs"][0]), "held_unverified")
 
 
+class SqliteTable:
+    """Table fake whose rows live in SQLite (C memory), so tracemalloc sees only Python-side growth."""
+
+    def __init__(self):
+        import sqlite3
+        self.db = sqlite3.connect(":memory:")
+        self.db.execute("create table t (p text, r text, v integer, body text, primary key (p, r))")
+
+    def create_entity(self, *, entity):
+        import json
+        from azure.core.exceptions import ResourceExistsError
+        try:
+            self.db.execute("insert into t values (?,?,1,?)",
+                            (entity["PartitionKey"], entity["RowKey"], json.dumps(dict(entity))))
+        except Exception as error:
+            if "UNIQUE" in str(error):
+                raise ResourceExistsError("duplicate") from None
+            raise
+
+    def get_entity(self, *, partition_key, row_key):
+        import json
+        from azure.data.tables import TableEntity
+        found = self.db.execute("select v, body from t where p=? and r=?", (partition_key, row_key)).fetchone()
+        if found is None:
+            raise ResourceNotFoundError("missing")
+        entity = TableEntity(json.loads(found[1]))
+        entity._metadata = {"etag": str(found[0]), "timestamp": None}
+        return entity
+
+    def update_entity(self, *, entity, mode, etag, match_condition):
+        import json
+        from azure.core.exceptions import ResourceModifiedError
+        done = self.db.execute("update t set v=v+1, body=? where p=? and r=? and v=?",
+                               (json.dumps(dict(entity)), entity["PartitionKey"], entity["RowKey"], int(etag)))
+        if done.rowcount != 1:
+            raise ResourceModifiedError("conflict")
+
+
+class CountingQueue:
+    def __init__(self):
+        self.sent = 0
+
+    def send_message(self, content, *, time_to_live):
+        self.sent += 1
+
+
+class GeneratedPages:
+    """Entry source producing each page on demand, so the source itself holds nothing."""
+
+    def __init__(self, jobs, page_size=500):
+        self.jobs, self.page_size = jobs, page_size
+
+    def list_page(self, token):
+        start = int(token or 0)
+        end = min(start + self.page_size, self.jobs)
+        return [document(number) for number in range(start + 1, end + 1)], (str(end) if end < self.jobs else None)
+
+
+class DiscoveryScaleTests(unittest.TestCase):
+    def discover(self, jobs):
+        table = SqliteTable()
+        self.addCleanup(table.db.close)
+        queue = CountingQueue()
+        storage = EnterpriseStorage(table, queue, FakeContainer(), clock=clocked([5000]))
+        digest = storage.write_snapshot(RUN, SNAPSHOT)
+        coordinator = RunCoordinator(storage, table, RUN, digest, GeneratedPages(jobs), clock=lambda: 5000,
+                                     stuck_after_seconds=600)
+        tracemalloc.start()
+        try:
+            checkpoint = coordinator.discover()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual((checkpoint["discovered"], checkpoint["complete"]), (jobs, True))
+        self.assertEqual(queue.sent, jobs)
+        return peak
+
+    def test_discovery_memory_does_not_grow_with_the_run(self):
+        small = self.discover(5000)
+        large = self.discover(50000)
+        self.assertLess(large, small * 1.5 + 512 * 1024, f"5k peak {small}, 50k peak {large}")
+        self.assertLess(large, 6 * 1024 * 1024, f"50k peak {large}")
+
+    def test_discovery_resumes_after_a_crash_without_restaging_or_duplicating(self):
+        table = SqliteTable()
+        queue = CountingQueue()
+        storage = EnterpriseStorage(table, queue, FakeContainer(), clock=clocked([5000]))
+        digest = storage.write_snapshot(RUN, SNAPSHOT)
+
+        def build():
+            return RunCoordinator(storage, table, RUN, digest, GeneratedPages(1200), clock=lambda: 5000,
+                                  stuck_after_seconds=600)
+
+        build().discover(max_pages=1)
+        checkpoint = build().discover()
+        self.assertEqual((checkpoint["discovered"], checkpoint["pages"]), (1200, 3))
+        self.assertEqual(storage.read_discovery_page(RUN, job_of(document(1))), 0)
+        self.assertEqual(storage.read_discovery_page(RUN, job_of(document(1200))), 2)
+        again = build().discover()
+        self.assertEqual(again["discovered"], 1200)
+        self.assertEqual(queue.sent, 1200)
+
+    def test_a_job_staged_by_a_later_page_fails_closed(self):
+        table = SqliteTable()
+        storage = EnterpriseStorage(table, CountingQueue(), FakeContainer(), clock=clocked([5000]))
+        digest = storage.write_snapshot(RUN, SNAPSHOT)
+        coordinator = RunCoordinator(storage, table, RUN, digest, PagedEntries([[document(1)], [document(2)]]),
+                                     clock=lambda: 5000, stuck_after_seconds=600)
+        storage.stage_discovered_batch(RUN, snapshot_digest=digest, entries=[document(1)], max_items=10,
+                                       discovery_page=5)
+        with self.assertRaisesRegex(DiscoveryError, "later page"):
+            coordinator.discover()
+
+    def test_a_staged_job_without_page_tracking_fails_closed(self):
+        table = SqliteTable()
+        storage = EnterpriseStorage(table, CountingQueue(), FakeContainer(), clock=clocked([5000]))
+        digest = storage.write_snapshot(RUN, SNAPSHOT)
+        storage.stage_discovered_batch(RUN, snapshot_digest=digest, entries=[document(1)], max_items=10)
+        coordinator = RunCoordinator(storage, table, RUN, digest, PagedEntries([[document(1)]]),
+                                     clock=lambda: 5000, stuck_after_seconds=600)
+        with self.assertRaises(DiscoveryError):
+            coordinator.discover()
+
+
 class ScaleTests(unittest.TestCase):
     JOBS = 50000
 
@@ -347,6 +471,39 @@ class ScaleTests(unittest.TestCase):
         self.assertLessEqual(len(reads), 1)  # the checkpoint; never one read per job
         self.assertLess(peak, 15 * 1024 * 1024, f"peak {peak} bytes")
         self.assertLess(elapsed, 120, f"{elapsed:.1f}s")
+
+    def test_verification_reads_each_job_partition_once_and_returns_status(self):
+        now, table, storage, ids = self.build()
+        coordinator = RunCoordinator(storage, table, RUN, "0" * 64, PagedEntries([]), clock=lambda: 5000,
+                                     stuck_after_seconds=600)
+        queried = {}
+        plain = table.query_entities
+
+        def counting(query_filter, *, parameters, **kwargs):
+            queried[parameters["partition"]] = queried.get(parameters["partition"], 0) + 1
+            return plain(query_filter, parameters=parameters, **kwargs)
+
+        table.query_entities = counting
+        result = coordinator.verify()
+        jobs = [count for partition, count in queried.items() if partition.startswith(f"{RUN}-")]
+        self.assertEqual((len(jobs), max(jobs)), (256, 1))
+        self.assertEqual(result["status"]["terminal"], self.JOBS)
+
+    def test_reconciliation_stays_blocked_by_any_unsettled_or_uncommitted_job(self):
+        now, table, storage, ids = self.build()
+        coordinator = RunCoordinator(storage, table, RUN, "0" * 64, PagedEntries([]), clock=lambda: 5000,
+                                     stuck_after_seconds=600)
+        self.assertEqual(coordinator.verify()["reconciled"], {"verified_jobs": self.JOBS})
+        key = (f"{RUN}-{ids[0][:2]}", ids[0])
+        row, version = table.rows[key]
+        for change in ({"intent": "in_flight"}, {"state": "claimed", "claim_token": "c" * 32}):
+            with self.subTest(change=change):
+                table.rows[key] = ({**row, **change}, version)
+                result = coordinator.verify()
+                self.assertFalse(result["verified_complete"])
+                self.assertIsNone(result["reconciled"])
+                self.assertFalse(result["authorizes_marker_release"])
+        table.rows[key] = (row, version)
 
     def test_lists_are_capped_but_counts_stay_exact_when_many_jobs_are_missing(self):
         now, table, storage, ids = self.build()

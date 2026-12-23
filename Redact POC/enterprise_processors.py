@@ -1,7 +1,7 @@
 """Adapters for the existing item processors; not connected to a live runner."""
 
-from audit_log import AuditLog
 from copy_working_item import CopyApi
+from enterprise_audit_create import EnterpriseAuditLog
 from evaluate_staged_document import WorkingDownload
 from enterprise_worker import EnterpriseWorkerError
 from enterprise_write_guard import GuardedCopyApi, GuardedGraph, GuardedUploader
@@ -22,8 +22,8 @@ class EnterpriseProcessors:
         self.existing_documents = existing_documents
 
     def _audit(self, claim, graph=None):
-        return AuditLog(graph or self.graph, self.settings, processing_mode="Enterprise",
-                        enterprise_run_id=claim.run_id, enterprise_job_id=claim.job_id)
+        return EnterpriseAuditLog(graph or self.graph, self.settings, processing_mode="Enterprise",
+                                  enterprise_run_id=claim.run_id, enterprise_job_id=claim.job_id)
 
     def _clients(self, guard):
         site_url = self.settings["site_url"]

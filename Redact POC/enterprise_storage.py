@@ -20,6 +20,10 @@ class EnterpriseStorageError(Exception):
     pass
 
 
+class ClaimNotCurrentError(EnterpriseStorageError):
+    """The job no longer shows this exact claim (token and fence); the holder must stop."""
+
+
 @dataclass(frozen=True)
 class EnterpriseClaim:
     run_id: str
@@ -48,6 +52,8 @@ JOB_STATES = ("pending", "claimed", "completed", "held", "reconciliation")
 MAX_PAGE_SIZE = 1000
 CHANGED_AT_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 MAX_RECORD_CHARS = 30000  # keeps a checkpoint or ledger payload inside one Table string property
+MAX_LEASE_SECONDS = 7 * 24 * 60 * 60
+HEARTBEAT_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -192,11 +198,15 @@ class EnterpriseStorage:
         self.snapshot_container = snapshot_container
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
-    def _now(self):
+    def utcnow(self):
+        """The injected storage clock as an aware UTC datetime."""
         value = self._clock()
         if not isinstance(value, datetime) or value.tzinfo is None:
             raise EnterpriseStorageError("The storage clock must return a timezone-aware datetime")
-        return value.astimezone(timezone.utc).strftime(CHANGED_AT_FORMAT)
+        return value.astimezone(timezone.utc)
+
+    def _now(self):
+        return self.utcnow().strftime(CHANGED_AT_FORMAT)
 
     def write_snapshot(self, run_id, value):
         _run_id(run_id)
@@ -229,9 +239,12 @@ class EnterpriseStorage:
             raise EnterpriseStorageError("The run snapshot has an invalid shape")
         return value
 
-    def create_job(self, run_id, kind, source_id, source, snapshot_digest):
+    def create_job(self, run_id, kind, source_id, source, snapshot_digest, discovery_page=None):
         _run_id(run_id)
         _digest(snapshot_digest)
+        if discovery_page is not None and (isinstance(discovery_page, bool)
+                                           or not isinstance(discovery_page, int) or discovery_page < 0):
+            raise EnterpriseStorageError("The discovery page must be a non-negative integer")
         actual_id, normalised = _source(kind, source)
         if not isinstance(source_id, str) or source_id != actual_id:
             raise EnterpriseStorageError("The source identity does not match")
@@ -241,6 +254,8 @@ class EnterpriseStorage:
         entity = {"PartitionKey": partition, "RowKey": row, "run_id": run_id,
                   "kind": kind, "source": payload, "snapshot_digest": snapshot_digest,
                   "state": "pending", "claim_token": "", "changed_at": self._now()}
+        if discovery_page is not None:
+            entity["discovery_page"] = discovery_page  # first page that listed the job; not compared on replay
         try:
             self.table.create_entity(entity=entity)
         except ResourceExistsError:
@@ -265,7 +280,20 @@ class EnterpriseStorage:
             raise EnterpriseStorageError("Conflicting job metadata; stop and reconcile") from None
         return job_id
 
-    def stage_discovered_batch(self, run_id, *, snapshot_digest, entries, max_items):
+    def read_discovery_page(self, run_id, job_id):
+        """Page that first listed the job, or None when no record exists; a record without one fails closed."""
+        partition, row = _job_keys(run_id, job_id)
+        try:
+            entity = self.table.get_entity(partition_key=partition, row_key=row)
+        except ResourceNotFoundError:
+            return None
+        self._validate_entity(entity, run_id, job_id)
+        page = entity.get("discovery_page")
+        if isinstance(page, bool) or not isinstance(page, int) or page < 0:
+            raise EnterpriseStorageError("The job has no recorded discovery page; reconcile")
+        return page
+
+    def stage_discovered_batch(self, run_id, *, snapshot_digest, entries, max_items, discovery_page=None):
         """Stage a bounded set of supplied sources without publishing or declaring discovery complete."""
         _run_id(run_id)
         _digest(snapshot_digest)
@@ -288,7 +316,7 @@ class EnterpriseStorage:
             prepared.append((kind, source_id, captured))
         restore_snapshot(self.read_snapshot(run_id, snapshot_digest))
         for kind, source_id, source in prepared:
-            self.create_job(run_id, kind, source_id, source, snapshot_digest)
+            self.create_job(run_id, kind, source_id, source, snapshot_digest, discovery_page)
         return {"observed": len(prepared)}
 
     def publish(self, run_id, job_id):
@@ -501,7 +529,89 @@ class EnterpriseStorage:
         self._validate_entity(entity, claim.run_id, claim.job_id)
         if (entity["state"] != "claimed" or entity["claim_token"] != claim.token
                 or self._fence(entity) != claim.fence):
-            raise EnterpriseStorageError("The claim is no longer valid; reconcile")
+            raise ClaimNotCurrentError("The claim is no longer valid; reconcile")
+
+    @staticmethod
+    def _heartbeat_keys(run_id, job_id):
+        return f"heartbeat-{_run_id(run_id)}-{_digest(job_id)[:2]}", job_id
+
+    @staticmethod
+    def _heartbeat_record(entity):
+        try:
+            fence, seq = entity["fence"], entity["seq"]
+            if (any(isinstance(value, bool) or not isinstance(value, int) or value < 0
+                    for value in (fence, seq))
+                    or re.fullmatch(r"[0-9a-f]{32}", entity["token"]) is None):
+                raise ValueError
+            return {"fence": fence, "seq": seq, "token": entity["token"],
+                    "beat_at": _parse_changed_at(entity["beat_at"]),
+                    "lease_until": _parse_changed_at(entity["lease_until"])}
+        except (KeyError, TypeError, ValueError):
+            raise EnterpriseStorageError("The heartbeat record is invalid; reconcile") from None
+        except EnterpriseStorageError:
+            raise EnterpriseStorageError("The heartbeat record is invalid; reconcile") from None
+
+    def record_heartbeat(self, claim, *, lease_seconds):
+        """Record that this fence-current claim holder is alive, in a row apart from the job.
+
+        The job row is only read, so a heartbeat can never make a worker's own conditional job write
+        fail. The fence is checked first and the heartbeat is replaced only if unchanged since it was
+        read; a newer fence in the heartbeat row also stops the writer. The two rows cannot be updated
+        atomically, so a heartbeat may land just after a fence: it then reports a holder that was alive
+        a moment ago, which can only delay a sweep, never cause one."""
+        if (isinstance(lease_seconds, bool) or not isinstance(lease_seconds, (int, float))
+                or not 0 < lease_seconds <= MAX_LEASE_SECONDS):
+            raise EnterpriseStorageError("A valid lease length is required")
+        self.verify_claim_current(claim)
+        partition, row = self._heartbeat_keys(claim.run_id, claim.job_id)
+        for _ in range(HEARTBEAT_ATTEMPTS):
+            beat_at = self.utcnow()
+            try:
+                existing = self.table.get_entity(partition_key=partition, row_key=row)
+            except ResourceNotFoundError:
+                existing = None
+            seq = 1
+            if existing is not None:
+                previous = self._heartbeat_record(existing)
+                if previous["fence"] > claim.fence:
+                    raise ClaimNotCurrentError("A newer claim holds the job; stop")
+                if previous["fence"] == claim.fence and previous["token"] == claim.token:
+                    seq = previous["seq"] + 1
+                    beat_at = max(beat_at, previous["beat_at"])  # never move a holder's heartbeat back
+            entity = {"PartitionKey": partition, "RowKey": row, "token": claim.token, "fence": claim.fence,
+                      "seq": seq, "beat_at": beat_at.strftime(CHANGED_AT_FORMAT),
+                      "lease_until": (beat_at + timedelta(seconds=lease_seconds)).strftime(
+                          CHANGED_AT_FORMAT)}
+            try:
+                if existing is None:
+                    self.table.create_entity(entity=entity)
+                else:
+                    self.table.update_entity(entity=entity, mode=UpdateMode.REPLACE,
+                                             etag=existing.metadata["etag"],
+                                             match_condition=MatchConditions.IfNotModified)
+            except (ResourceExistsError, ResourceModifiedError):
+                continue
+            return {"beat_at": beat_at, "seq": seq}
+        raise EnterpriseStorageError("The heartbeat changed concurrently; reconcile")
+
+    def read_liveness_evidence(self, run_id, job_id):
+        """Read-only evidence for the lease probe: the job's state and change time plus its heartbeat.
+
+        Neither field proves a holder stopped; a missing heartbeat is reported as None."""
+        partition, row = _job_keys(run_id, job_id)
+        entity = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(entity, run_id, job_id)
+        changed = entity.get("changed_at")
+        heartbeat = None
+        hb_partition, hb_row = self._heartbeat_keys(run_id, job_id)
+        try:
+            heartbeat = self._heartbeat_record(
+                self.table.get_entity(partition_key=hb_partition, row_key=hb_row))
+        except ResourceNotFoundError:
+            pass
+        return {"state": entity["state"], "fence": self._fence(entity),
+                "changed_at": None if changed is None else _parse_changed_at(changed),
+                "heartbeat": heartbeat}
 
     def quarantine_uncertain_claim(self, run_id, job_id, *, reason="interrupted_claim",
                                    quiet_seconds=None):
@@ -988,6 +1098,9 @@ class EnterpriseStorage:
             raise EnterpriseStorageError("The job write intent is invalid; reconcile")
         if "changed_at" in entity:
             _parse_changed_at(entity["changed_at"])
+        page = entity.get("discovery_page")
+        if "discovery_page" in entity and (isinstance(page, bool) or not isinstance(page, int) or page < 0):
+            raise EnterpriseStorageError("The job discovery page is invalid; reconcile")
         metadata = getattr(entity, "metadata", None)
         if not isinstance(metadata, dict) or not isinstance(metadata.get("etag"), str) or not metadata["etag"]:
             raise EnterpriseStorageError("The job record has no version; reconcile")

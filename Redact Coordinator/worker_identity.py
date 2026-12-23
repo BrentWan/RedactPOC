@@ -17,6 +17,7 @@ MAX_TOKEN_BYTES = 16 * 1024
 MAX_CLOCK_SKEW_SECONDS = 120
 MAX_LIFETIME_SECONDS = 24 * 60 * 60
 ALLOWED_ALGORITHMS = ("RS256",)
+TOKEN_ID_CLAIMS = ("jti", "uti")
 _KID = re.compile(r"^[A-Za-z0-9_\-.]{1,128}$")
 
 
@@ -53,9 +54,14 @@ class WorkerAuthPolicy:
     tenant_id: str
     allowed_workers: frozenset  # of (application_id, object_id) pairs
     required_role: str = None
+    # Entra v2 application tokens carry "uti" (unique token identifier), not "jti".
+    token_id_claim: str = "jti"
 
     @classmethod
-    def create(cls, *, issuer, audience, tenant_id, allowed_workers, required_role=None):
+    def create(cls, *, issuer, audience, tenant_id, allowed_workers, required_role=None,
+               token_id_claim="jti"):
+        if token_id_claim not in TOKEN_ID_CLAIMS:
+            raise ValueError("The token identifier claim must be jti or uti")
         if not isinstance(issuer, str) or not issuer.startswith("https://") or issuer != issuer.strip():
             raise ValueError("An explicit https issuer is required")
         _guid(tenant_id, "tenant identity")
@@ -72,7 +78,7 @@ class WorkerAuthPolicy:
             pairs.add((_guid(entry[0], "application identity"), _guid(entry[1], "object identity")))
         if required_role is not None and (not isinstance(required_role, str) or not required_role):
             raise ValueError("The required role must be a non-empty string")
-        return cls(issuer, audience, tenant_id, frozenset(pairs), required_role)
+        return cls(issuer, audience, tenant_id, frozenset(pairs), required_role, token_id_claim)
 
 
 def _b64(segment):
@@ -192,7 +198,8 @@ def validate_worker_token(token, policy, key_set, now):
         roles = claims.get("roles")
         if not isinstance(roles, list) or policy.required_role not in roles:
             raise WorkerAuthenticationError("Worker is not permitted")
-    token_id = claims.get("jti")
+    # A missing identifier is allowed here but the replay guard rejects it (fail closed).
+    token_id = claims.get(policy.token_id_claim)
     if token_id is not None and (not isinstance(token_id, str) or not _KID.match(token_id)):
         raise WorkerAuthenticationError("Invalid token")
     return AuthenticatedWorker(application_id, object_id, policy.tenant_id, int(expires), token_id,

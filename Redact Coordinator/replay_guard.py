@@ -1,4 +1,6 @@
-"""Short-lived replay cache for verified worker tokens (jti), with an injected clock.
+"""Short-lived replay cache for verified worker tokens, with an injected clock.
+
+The token identifier is the claim named by the policy (jti, or uti for Entra v2).
 
 Process-local only: it does not protect across instances or restarts, so it is
 defence in depth, not a substitute for a shared store. Fails closed when full.
@@ -19,7 +21,7 @@ class ReplayGuard:
         self._lock = threading.Lock()
 
     def check_and_record(self, worker):
-        """Accept a verified token once; replays, missing jti or a full cache are rejected."""
+        """Accept a verified token once; replays, a missing token id or a full cache are rejected."""
         token_id = getattr(worker, "token_id", None)
         if not isinstance(token_id, str) or not token_id:
             raise WorkerAuthenticationError("Invalid token")

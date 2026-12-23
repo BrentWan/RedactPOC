@@ -63,6 +63,15 @@ class InMemoryLedger:
                 owners[item_id] = min(owners.get(item_id, self.pages[key]), self.pages[key])
         return owners
 
+    def first_pages(self, item_ids):
+        wanted = set(item_ids)
+        owners = {}
+        for key, ids in self.entries.items():
+            for item_id in ids:
+                if item_id in wanted:
+                    owners[item_id] = min(owners.get(item_id, self.pages[key]), self.pages[key])
+        return owners
+
     def discovered_item_ids(self):
         return [i for ids in self.entries.values() for i in ids]
 
@@ -91,14 +100,17 @@ class DiscoveryPlanner:
         if cp["run_id"] != self.run_id:
             raise DiscoveryError("checkpoint belongs to a different run")
         done = 0
-        owners = self.ledger.item_pages()  # ids already recorded, with their first page
+        first_pages = getattr(self.ledger, "first_pages", None)
+        legacy_owners = None if first_pages is not None else self.ledger.item_pages()
         while not cp["complete"] and (max_pages is None or done < max_pages):
             items, next_token = self.source.list_page(cp["next_token"])
             ids = [str(i) for i in items]
             page_index = cp["pages"]
             unique = []
             duplicates = []
-            for item_id in dict.fromkeys(ids):  # drop in-page duplicates, keep order
+            page_ids = list(dict.fromkeys(ids))  # drop in-page duplicates, keep order
+            owners = first_pages(page_ids) if first_pages is not None else legacy_owners
+            for item_id in page_ids:
                 owner = owners.get(item_id)
                 if owner is None or owner == page_index:  # same page: a replay, not a duplicate
                     unique.append(item_id)
@@ -110,7 +122,8 @@ class DiscoveryPlanner:
                 chunk = unique[start:start + self.manifest_size]
                 key = manifest_id(self.run_id, chunk)
                 self.ledger.record(key, chunk, page_index)  # ledger first: never enqueue untracked work
-                owners.update(dict.fromkeys(chunk, page_index))
+                if legacy_owners is not None:
+                    legacy_owners.update(dict.fromkeys(chunk, page_index))
                 self.queue.enqueue(key, {"run_id": self.run_id, "item_ids": chunk})
             cp = dict(cp)
             cp["pages"] += 1

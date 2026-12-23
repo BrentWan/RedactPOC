@@ -9,7 +9,9 @@ from azure.data.tables import TableErrorCode, UpdateMode
 
 from enterprise_storage import EnterpriseStorageError, _table_continuation
 from reset_poc import ResetError
-from enterprise_workload_policy import AuthorizedWorkload
+from enterprise_workload_policy import AuthorizedOperator, AuthorizedWorkload
+
+MAX_RUN_WORKERS = 98  # keeps the creation transaction within Table's 100-operation limit
 
 
 class EnterpriseAdmissionError(Exception):
@@ -65,25 +67,66 @@ class EnterpriseAdmission:
                 or entity.get("state") not in ("open", "draining")):
             raise EnterpriseAdmissionError("The admission gate is invalid; reconcile")
         _identity(entity.get("revision"))
+        maximum, admitted = entity.get("max_workers"), entity.get("admitted")
+        if (any(isinstance(value, bool) or not isinstance(value, int) for value in (maximum, admitted))
+                or not 1 <= maximum <= MAX_RUN_WORKERS or not 0 <= admitted <= maximum
+                or not isinstance(entity.get("created_by"), str) or not entity["created_by"]):
+            raise EnterpriseAdmissionError("The admission gate is invalid; reconcile")
         _etag(entity)
         return entity
 
-    def open(self, run_id):
+    def _assignment(self, run_id, worker_id):
         partition = _partition(run_id)
+        entity = self.table.get_entity(partition_key=partition, row_key=f"assigned-{worker_id}")
+        if (entity.get("PartitionKey") != partition or entity.get("RowKey") != f"assigned-{worker_id}"
+                or entity.get("run_id") != run_id or entity.get("kind") != "assignment"
+                or entity.get("worker_id") != worker_id or entity.get("state") not in ("assigned", "admitted")):
+            raise EnterpriseAdmissionError("The worker assignment is invalid; reconcile")
+        _etag(entity)
+        return entity
+
+    def create_run(self, run_id, operator, worker_ids, max_workers):
+        """Register a run and its worker allow-list; only an authorized operator may do this.
+
+        Assignments are written with the gate in one transaction and never change afterwards.
+        """
+        partition = _partition(run_id)
+        if not isinstance(operator, AuthorizedOperator):
+            raise EnterpriseAdmissionError("A validated operator identity is required")
+        if (isinstance(worker_ids, (str, bytes)) or not isinstance(worker_ids, (list, tuple, set, frozenset))
+                or not 1 <= len(worker_ids) <= MAX_RUN_WORKERS):
+            raise EnterpriseAdmissionError(f"Between 1 and {MAX_RUN_WORKERS} assigned workers are required")
+        assigned = sorted({_identity(worker_id) for worker_id in worker_ids})
+        if len(assigned) != len(worker_ids):
+            raise EnterpriseAdmissionError("Assigned workers must be unique")
+        if operator.worker_id in assigned:
+            raise EnterpriseAdmissionError("An operator cannot be assigned as a worker")
+        if (isinstance(max_workers, bool) or not isinstance(max_workers, int)
+                or not 1 <= max_workers <= len(assigned)):
+            raise EnterpriseAdmissionError("The worker cap must be from 1 to the number of assigned workers")
         self._verify_coordinator(run_id)
         revision = uuid.uuid4().hex
-        gate = {"PartitionKey": partition, "RowKey": "gate", "run_id": run_id,
-                "kind": "gate", "state": "open", "revision": revision}
+        gate = {"PartitionKey": partition, "RowKey": "gate", "run_id": run_id, "kind": "gate",
+                "state": "open", "revision": revision, "max_workers": max_workers, "admitted": 0,
+                "created_by": operator.operator_id}
+        rows = [{"PartitionKey": partition, "RowKey": f"assigned-{worker_id}", "run_id": run_id,
+                 "kind": "assignment", "worker_id": worker_id, "state": "assigned"} for worker_id in assigned]
         try:
-            self.table.create_entity(entity=gate)
+            self.table.submit_transaction([("create", gate)] + [("create", row) for row in rows])
             actual = self._gate(run_id)
+            for row in rows:
+                stored = self._assignment(run_id, row["worker_id"])
+                if any(stored.get(key) != value for key, value in row.items()):
+                    raise EnterpriseAdmissionError("The run assignments could not be verified; reconcile")
         except AzureError as error:
-            raise EnterpriseAdmissionError("The admission gate could not be established; reconcile") from error
-        if actual["state"] != "open" or actual["revision"] != revision:
-            raise EnterpriseAdmissionError("The admission gate could not be verified; reconcile")
+            raise EnterpriseAdmissionError("The run could not be established; reconcile") from error
+        if (actual["state"] != "open" or actual["revision"] != revision
+                or actual["max_workers"] != max_workers or actual["admitted"] != 0
+                or actual["created_by"] != operator.operator_id):
+            raise EnterpriseAdmissionError("The run could not be verified; reconcile")
         self._verify_coordinator(run_id, after_write=True)
 
-    def admit(self, run_id, worker_id):
+    def _admit(self, run_id, worker_id):
         partition = _partition(run_id)
         _identity(worker_id)
         self._verify_coordinator(run_id)
@@ -91,14 +134,25 @@ class EnterpriseAdmission:
             gate = self._gate(run_id)
             if gate["state"] != "open":
                 raise EnterpriseAdmissionError("Admissions are closed; reconcile")
+            if gate["admitted"] >= gate["max_workers"]:
+                raise EnterpriseAdmissionError("The run worker cap is reached")
+            try:
+                assignment = self._assignment(run_id, worker_id)
+            except ResourceNotFoundError as error:
+                raise EnterpriseAdmissionError("The worker is not assigned to this run; refused") from error
             updated = dict(gate)
-            updated["revision"] = uuid.uuid4().hex
+            updated.update(revision=uuid.uuid4().hex, admitted=gate["admitted"] + 1)
+            admitted = dict(assignment)
+            admitted["state"] = "admitted"
             worker = {"PartitionKey": partition, "RowKey": f"worker-{worker_id}",
                       "run_id": run_id, "kind": "worker", "worker_id": worker_id}
             self._verify_coordinator(run_id)
+            # One same-partition transaction: the gate version, the assignment and the new record all move together.
             self.table.submit_transaction([
                 ("update", updated, {"mode": UpdateMode.REPLACE, "etag": _etag(gate),
                                      "match_condition": MatchConditions.IfNotModified}),
+                ("update", admitted, {"mode": UpdateMode.REPLACE, "etag": _etag(assignment),
+                                      "match_condition": MatchConditions.IfNotModified}),
                 ("create", worker),
             ])
             actual = self.table.get_entity(partition_key=partition, row_key=worker["RowKey"])
@@ -110,17 +164,19 @@ class EnterpriseAdmission:
         self._verify_coordinator(run_id, after_write=True)
 
     def admit_authorized(self, run_id, workload):
-        """Admit a workload proven by validated claims; the worker ID is derived, not supplied.
+        """Admit a workload proven by validated claims into a run it is assigned to.
 
-        The derived ID is stable, so a second admission of the same identity in a run
-        conflicts and needs reconciliation rather than silently re-admitting.
+        The worker ID is derived, not supplied. Admission needs a coordinator-registered assignment,
+        an open run and spare capacity. A repeat admission conflicts and needs reconciliation.
         """
         if not isinstance(workload, AuthorizedWorkload):
             raise EnterpriseAdmissionError("A validated workload identity is required")
-        self.admit(run_id, workload.worker_id)
+        self._admit(run_id, workload.worker_id)
 
-    def drain(self, run_id):
+    def drain(self, run_id, operator):
         _identity(run_id)
+        if not isinstance(operator, AuthorizedOperator):
+            raise EnterpriseAdmissionError("A validated operator identity is required")
         self._verify_coordinator(run_id)
         try:
             gate = self._gate(run_id)

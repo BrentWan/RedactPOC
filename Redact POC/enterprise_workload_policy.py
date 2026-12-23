@@ -49,7 +49,32 @@ def _guid(value):
     return value
 
 
-class EnterpriseWorkloadPolicy:
+class AuthorizedOperator:
+    """Run-administration identity proven by validated operator claims; only the policy can create it."""
+
+    __slots__ = ("tenant_id", "principal_id", "client_id")
+
+    def __init__(self, token, tenant_id, principal_id, client_id):
+        if token is not _AUTHORIZED:
+            raise EnterpriseWorkloadPolicyError("An operator identity comes only from validated claims")
+        object.__setattr__(self, "tenant_id", tenant_id)
+        object.__setattr__(self, "principal_id", principal_id)
+        object.__setattr__(self, "client_id", client_id)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("AuthorizedOperator is immutable")
+
+    @property
+    def operator_id(self):
+        return f"{self.tenant_id}/{self.client_id}/{self.principal_id}"
+
+    @property
+    def worker_id(self):
+        """The worker ID this identity would derive, so a run can refuse to assign an operator to itself."""
+        return uuid.uuid5(_WORKER_NAMESPACE, self.operator_id).hex
+
+
+class _ClaimsPolicy:
     """Compare claims only after a trusted platform has authenticated the token."""
 
     def __init__(self, *, tenant_id, principal_id, client_id, audience, issuer, role):
@@ -87,6 +112,8 @@ class EnterpriseWorkloadPolicy:
                 or self.role not in roles):
             raise EnterpriseWorkloadPolicyError("The workload claims are not permitted")
 
+
+class EnterpriseWorkloadPolicy(_ClaimsPolicy):
     def authorize_validated_claims(self, claims):
         """Return the workload identity for claims already verified by the token validator.
 
@@ -94,3 +121,22 @@ class EnterpriseWorkloadPolicy:
         """
         self.check_authenticated_claims(claims)
         return AuthorizedWorkload(_AUTHORIZED, claims["tid"], claims["oid"], claims["azp"])
+
+
+class EnterpriseOperatorPolicy(_ClaimsPolicy):
+    """Policy for the run-creating operator identity, which workers must not hold."""
+
+    def authorize_validated_claims(self, claims):
+        self.check_authenticated_claims(claims)
+        return AuthorizedOperator(_AUTHORIZED, claims["tid"], claims["oid"], claims["azp"])
+
+
+def require_role_separation(worker_policy, operator_policy):
+    """Refuse a configuration in which workers could hold the operator's role or identity."""
+    if (not isinstance(worker_policy, EnterpriseWorkloadPolicy)
+            or not isinstance(operator_policy, EnterpriseOperatorPolicy)):
+        raise EnterpriseWorkloadPolicyError("A worker policy and an operator policy are required")
+    if (worker_policy.role == operator_policy.role
+            or worker_policy.principal_id == operator_policy.principal_id
+            or worker_policy.client_id == operator_policy.client_id):
+        raise EnterpriseWorkloadPolicyError("Operator and worker roles and identities must be distinct")

@@ -154,6 +154,43 @@ enterprise_deploy 8 OK, Function 23 OK. Nothing deployed or cloud-connected.
 - **Still needs the user:** pilot approval, tenant/region, real prices,
   measured batches, run-binding decision, independent review of the fix.
 
+### Enterprise progress - 23 Dec 2026, round 4 (local only, uncommitted)
+
+Suites: Redact POC 1,207 OK (40 skipped), Coordinator 64 OK, enterprise_deploy
+14 OK, Function 23 OK. Deployment plan from user: existing dev tenant, UK South,
+separate resources; phased batches (P1 100/500/1,000; P2 5k/10k/20k; P3
+30k-100k by 10k; P4 200k-500k by 100k); first data = 16 Dec run data in this
+environment, later real client data; Uncertain reviewed via existing Uncertain
+folder + Retry Uncertain; rules/lists freeze per run. Deployment approval
+still pending: not sure yet; templates are review-only.
+
+- **Heartbeat/scale/audit:** `enterprise_heartbeat.py` (fence-checked
+  heartbeats, self-fence, `HeartbeatConfig` interval rules), lease probe fed
+  from stored evidence, bounded-memory discovery (50k test), single-pass
+  `verify()`, `enterprise_audit_create.py` (no adoption of definite conflicts).
+  Residual: skew unmeasured, post-check stalls bounded only by quiet period,
+  SharePoint unique-value atomicity unproven, "interrupted" needs a queue reader.
+- **Run binding:** operator role separate from worker role; `create_run`
+  writes cap + immutable assignments; `admit_authorized` only for assigned
+  workers into open runs; `jti`/`uti` configurable; `cryptography>=46,<52`.
+  Route still 503 and not wired to registry/operator role.
+- **IaC draft (not compiled, not deployed):** `enterprise_deploy\infra\`
+  (main.bicep, main.dev.bicepparam, DEPLOY-REVIEW.md). Open: native packages
+  (`apryse-sdk`, `lxml`, `Pillow`) on Flex Linux, Python 3.12 support on Flex,
+  min instance count, custom table role DataActions, manual Graph/Exchange/
+  OpenAI/Easy Auth/alerts steps; app settings are placeholders.
+- **Prices:** `price_table.template.json` + `price_notes.md` (public list
+  UK South, USD, retrieved 23 Dec; GPT-4o 2024-11-20 $3.025/$12.10 per 1M
+  in/out). Storage blend and per-worker-hour hosting rate deliberately null;
+  EA/contract rates, redundancy (LRS assumed), Tables account type unresolved.
+- **Rollout tooling:** `phased_rollout_plan.md`, `enterprise_batch_gate.py`
+  (GO/HOLD/STOP, fail closed), `enterprise_uncertain_report.py` (ids and
+  reason codes only). Thresholds are proposed defaults; reason codes are
+  keyword-matched; not wired to storage/audit/cost.
+- **Still needs the user:** deployment approval, storage redundancy and
+  hosting size, thresholds, confirm Flex vs Premium, Graph/Exchange/OpenAI
+  grants, independent review, manual deploy per DEPLOY-REVIEW.md.
+
 ### Current POC and handover cautions
 
 - The user's screenshot showed audit 930 as Success after a retry; its

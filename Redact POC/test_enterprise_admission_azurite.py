@@ -11,7 +11,8 @@ from unittest.mock import Mock, patch
 from azure.core.exceptions import AzureError, ResourceNotFoundError
 from azure.data.tables import TableErrorCode, TableServiceClient
 
-from enterprise_admission import EnterpriseAdmission, EnterpriseAdmissionError
+from enterprise_admission import EnterpriseAdmissionError
+from test_enterprise_admission import EnterpriseAdmission
 
 
 PORT = os.environ.get("AZURITE_TABLE_TEST_PORT")
@@ -57,7 +58,7 @@ class AzuriteAdmissionTests(unittest.TestCase):
         self.run_id = uuid.uuid4().hex
         self.worker_id = uuid.uuid4().hex
         self.admission = EnterpriseAdmission(self.table, Mock())
-        self.admission.open(self.run_id)
+        self.admission.open(self.run_id, [self.worker_id])
 
     def assert_conflict(self, error):
         self.assertIsInstance(error.__cause__, AzureError)

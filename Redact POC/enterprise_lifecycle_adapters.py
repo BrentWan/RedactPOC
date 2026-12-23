@@ -129,7 +129,23 @@ class StorageManifestLedger:
         for start in range(0, len(entries), self._max_items):
             self._storage.stage_discovered_batch(
                 self._run_id, snapshot_digest=self._digest,
-                entries=entries[start:start + self._max_items], max_items=self._max_items)
+                entries=entries[start:start + self._max_items], max_items=self._max_items,
+                discovery_page=page)
+
+    def first_pages(self, item_ids):
+        """Map of the given ids already staged -> their discovery page, by point reads.
+
+        Memory is bounded by the ids asked about (one page), not by the run. A staged job with no
+        page fails closed: it predates page tracking and cannot be classified."""
+        pages = {}
+        for item_id in item_ids:
+            try:
+                page = self._storage.read_discovery_page(self._run_id, item_id)
+            except EnterpriseStorageError as error:
+                raise DiscoveryError(str(error)) from None
+            if page is not None:
+                pages[item_id] = page
+        return pages
 
     def item_pages(self):
         """Map of item id -> earliest page; holds every id, so discovery is its only bulk user."""

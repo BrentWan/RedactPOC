@@ -7,7 +7,7 @@ from admission_settings import AdmissionSettingsError, load_admission_settings
 from replay_guard import ReplayGuard
 from signing_keys import CachingJwksProvider, SigningKeyError, derive_jwks_url
 from test_worker_identity import NOW, FakeKey, make_token
-from worker_identity import WorkerAuthenticationError
+from worker_identity import WorkerAuthPolicy, WorkerAuthenticationError
 
 TENANT = "3f2a9c1e-7b44-4d0a-9e15-6c8d2f1b0a73"
 APP = "9e8d7c6b-5a49-4b38-8c27-1d0e9f8a7b65"
@@ -95,11 +95,11 @@ class SigningKeyTests(unittest.TestCase):
         self.assertIsNone(provider(Fetcher(jwks("k1")), clock)("../bad"))
 
 
-def admission_config(clock, fetcher=None):
+def admission_config(clock, fetcher=None, **extra):
     settings = load_admission_settings({"ADMISSION_AUTHENTICATION_JSON": json.dumps({
         "tenant_id": TENANT, "issuer": ISSUER, "audience": "api://fictional-coordinator",
         "required_role": ROLE, "key_hosts": [HOST],
-        "allowed_workers": [{"application_id": APP, "object_id": OID}]})})
+        "allowed_workers": [{"application_id": APP, "object_id": OID}], **extra})})
     return settings.build(fetcher=fetcher or Fetcher(jwks("key1")), clock=clock,
                           key_factory=lambda jwk: FakeKey())
 
@@ -209,6 +209,42 @@ class ReplayAndLoggingTests(unittest.TestCase):
             guard.check_and_record(second)
         self.clock.now = first.expires_at + 1000
         guard.check_and_record(second)
+
+    def test_configured_uti_claim_is_the_replay_key_and_missing_claim_fails_closed(self):
+        config = admission_config(self.clock, token_id_claim="uti")
+        token = self.claims(jti=None, uti="uti-1")
+        self.assertEqual(self.authenticate(token, config).token_id, "uti-1")
+        with self.assertRaisesRegex(WorkerAuthenticationError, "Authentication failed"):
+            self.authenticate(token, config)
+        self.assertEqual(json.loads(self.records[-1])["reason"], "replay")
+        self.authenticate(self.claims(jti=None, uti="uti-2"), config)
+        for token in (self.claims(jti="jti-9"), self.claims(jti="jti-9", uti=5)):  # jti is ignored under uti
+            with self.assertRaises(WorkerAuthenticationError):
+                self.authenticate(token, config)
+        with self.assertRaises(WorkerAuthenticationError):  # default config still needs jti
+            self.authenticate(self.claims(jti=None, uti="uti-3"), admission_config(self.clock))
+
+    def test_token_id_claim_setting_is_restricted_to_jti_or_uti(self):
+        env = {"ADMISSION_TENANT_ID": TENANT, "ADMISSION_ISSUER": ISSUER, "ADMISSION_AUDIENCE": "api://x-fictional",
+               "ADMISSION_REQUIRED_ROLE": ROLE, "ADMISSION_ALLOWED_WORKERS": f"{APP}:{OID}",
+               "ADMISSION_KEY_HOSTS": HOST}
+        self.assertEqual(load_admission_settings({**env, "ADMISSION_TOKEN_ID_CLAIM": "uti"}).policy.token_id_claim,
+                         "uti")
+        self.assertEqual(load_admission_settings(env).policy.token_id_claim, "jti")
+        for value in ("sub", "", "UTI"):
+            with self.subTest(value=value), self.assertRaises(AdmissionSettingsError):
+                load_admission_settings({**env, "ADMISSION_TOKEN_ID_CLAIM": value})
+
+    def test_policy_token_id_claim_is_validated(self):
+        self.assertEqual(WorkerAuthPolicy.create(**self.policy_args()).token_id_claim, "jti")
+        self.assertEqual(WorkerAuthPolicy.create(**self.policy_args(), token_id_claim="uti").token_id_claim, "uti")
+        for claim in ("sub", "", None, "JTI"):
+            with self.subTest(claim=claim), self.assertRaises(ValueError):
+                WorkerAuthPolicy.create(**self.policy_args(), token_id_claim=claim)
+
+    def policy_args(self):
+        return {"issuer": ISSUER, "audience": "api://fictional-coordinator", "tenant_id": TENANT,
+                "allowed_workers": [(APP, OID)]}
 
     def test_unexpected_internal_errors_fail_closed(self):
         config = admission_config(self.clock)

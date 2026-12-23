@@ -12,34 +12,79 @@ from azure.core.exceptions import AzureError, ResourceExistsError, ResourceModif
 from azure.core.paging import ItemPaged
 from azure.data.tables import TableClient, TableEntity, UpdateMode
 
-from enterprise_admission import EnterpriseAdmission, EnterpriseAdmissionError
-from enterprise_workload_policy import AuthorizedWorkload, EnterpriseWorkloadPolicy, EnterpriseWorkloadPolicyError
+from enterprise_admission import EnterpriseAdmission as _Admission, EnterpriseAdmissionError
+from enterprise_workload_policy import (
+    AuthorizedOperator, AuthorizedWorkload, EnterpriseOperatorPolicy, EnterpriseWorkloadPolicy,
+    EnterpriseWorkloadPolicyError, require_role_separation)
 from cloud_lock import CloudRunLock
 from reset_poc import ResetError
 from test_enterprise_storage import FakeTable, FakeTableResponse, FakeTableTransport, RUN
 
 
 WORKER = "b" * 32
+OTHER_RUN = "e" * 32
+ASSIGNED = (WORKER, "c" * 32, "d" * 32)
+TENANT = "3f2a9c1e-7b44-4d0a-9e15-6c8d2f1b0a73"
+AUDIENCE = "5c4b3a29-1807-4f6e-9d5c-4b3a29180716"
+ISSUER = "https://login.example.invalid/fictional/v2.0"
+WORKER_SETTINGS = dict(tenant_id=TENANT, principal_id="a1b2c3d4-1111-4222-8333-444455556666",
+                       client_id="9e8d7c6b-5a49-4b38-8c27-1d0e9f8a7b65", audience=AUDIENCE,
+                       issuer=ISSUER, role="Worker.Admit")
+OPERATOR_SETTINGS = dict(tenant_id=TENANT, principal_id="b2c3d4e5-2222-4333-8444-555566667777",
+                         client_id="8d7c6b5a-4938-4a27-9b16-0d9e8f7a6b54", audience=AUDIENCE,
+                         issuer=ISSUER, role="Run.Operate")
+
+
+def claims_for(settings):
+    return {"tid": settings["tenant_id"], "oid": settings["principal_id"], "azp": settings["client_id"],
+            "aud": settings["audience"], "iss": settings["issuer"], "ver": "2.0", "idtyp": "app",
+            "roles": [settings["role"]]}
+
+
+OPERATOR = EnterpriseOperatorPolicy(**OPERATOR_SETTINGS).authorize_validated_claims(claims_for(OPERATOR_SETTINGS))
+
+
+class EnterpriseAdmission(_Admission):
+    """Test harness: open/admit/drain shortcuts over the operator-owned run registry."""
+
+    def open(self, run_id, workers=ASSIGNED, cap=None):
+        self.create_run(run_id, OPERATOR, list(workers), cap or len(workers))
+
+    def admit(self, run_id, worker_id):
+        self._admit(run_id, worker_id)
+
+    def drain(self, run_id):
+        super().drain(run_id, OPERATOR)
 
 
 class FakeAdmissionTable(FakeTable):
     def submit_transaction(self, operations):
-        (update, gate, options), (create, worker) = operations
-        if (update != "update" or create != "create"
-                or options["mode"] != UpdateMode.REPLACE
-                or options["match_condition"] != MatchConditions.IfNotModified
-                or gate["PartitionKey"] != worker["PartitionKey"]):
-            raise AssertionError("A same-partition conditional transaction is required")
-        gate_key = (gate["PartitionKey"], gate["RowKey"])
-        worker_key = (worker["PartitionKey"], worker["RowKey"])
+        if not 1 <= len(operations) <= 100 or len({op[1]["PartitionKey"] for op in operations}) != 1:
+            raise AssertionError("A same-partition transaction of up to 100 operations is required")
         with self.lock:
-            _, version = self.rows[gate_key]
-            if options["etag"] != str(version):
-                raise ResourceModifiedError("stale gate")
-            if worker_key in self.rows:
-                raise ResourceExistsError("duplicate worker")
-            self.rows[gate_key] = (dict(gate), version + 1)
-            self.rows[worker_key] = (dict(worker), 1)
+            staged = dict(self.rows)
+            for operation in operations:
+                kind, entity = operation[:2]
+                key = (entity["PartitionKey"], entity["RowKey"])
+                if kind == "create":
+                    if key in staged:
+                        raise ResourceExistsError("duplicate")
+                    staged[key] = (dict(entity), 1)
+                elif kind == "update":
+                    options = operation[2]
+                    if (options["mode"] != UpdateMode.REPLACE
+                            or options["match_condition"] != MatchConditions.IfNotModified):
+                        raise AssertionError("A conditional replacement is required")
+                    if key not in staged:
+                        raise ResourceNotFoundError("missing")
+                    version = staged[key][1]
+                    if options["etag"] != str(version):
+                        raise ResourceModifiedError("stale row")
+                    staged[key] = (dict(entity), version + 1)
+                else:
+                    raise AssertionError("Unsupported operation")
+            self.rows = staged
+
 
 
 class EnterpriseAdmissionTests(unittest.TestCase):
@@ -50,15 +95,10 @@ class EnterpriseAdmissionTests(unittest.TestCase):
         self.partition = f"admission-{RUN}"
 
     def test_admit_authorized_derives_worker_id_from_validated_claims_only(self):
-        policy = EnterpriseWorkloadPolicy(
-            tenant_id="3f2a9c1e-7b44-4d0a-9e15-6c8d2f1b0a73", principal_id="a1b2c3d4-1111-4222-8333-444455556666",
-            client_id="9e8d7c6b-5a49-4b38-8c27-1d0e9f8a7b65", audience="5c4b3a29-1807-4f6e-9d5c-4b3a29180716",
-            issuer="https://login.example.invalid/fictional/v2.0", role="Worker.Admit")
-        claims = {"tid": policy.tenant_id, "oid": policy.principal_id, "azp": policy.client_id,
-                  "aud": policy.audience, "iss": policy.issuer, "ver": "2.0", "idtyp": "app",
-                  "roles": ["Worker.Admit"]}
+        policy = EnterpriseWorkloadPolicy(**WORKER_SETTINGS)
+        claims = claims_for(WORKER_SETTINGS)
         workload = policy.authorize_validated_claims(claims)
-        self.admission.open(RUN)
+        self.admission.open(RUN, [workload.worker_id])
         self.admission.admit_authorized(RUN, workload)
         self.assertIn((self.partition, f"worker-{workload.worker_id}"), self.table.rows)
         with self.assertRaises(EnterpriseAdmissionError):
@@ -203,7 +243,7 @@ class EnterpriseAdmissionTests(unittest.TestCase):
         read = self.table.get_entity
 
         def lose_worker_read(*, partition_key, row_key):
-            if row_key != "gate":
+            if row_key.startswith("worker-"):
                 raise AzureError("fictional read failure")
             return read(partition_key=partition_key, row_key=row_key)
 
@@ -231,19 +271,25 @@ class EnterpriseAdmissionTests(unittest.TestCase):
         client = TableClient(endpoint="https://fictional.table.core.windows.net",
                              table_name="fictional", credential=AzureSasCredential("fictional"))
         gate = TableEntity({"PartitionKey": self.partition, "RowKey": "gate", "run_id": RUN,
-                            "kind": "gate", "state": "open", "revision": "c" * 32})
+                            "kind": "gate", "state": "open", "revision": "c" * 32, "max_workers": 1,
+                            "admitted": 0, "created_by": OPERATOR.operator_id})
         gate._metadata = {"etag": '"fictional-etag"', "timestamp": None}
+        assignment = TableEntity({"PartitionKey": self.partition, "RowKey": f"assigned-{WORKER}",
+                                  "run_id": RUN, "kind": "assignment", "worker_id": WORKER,
+                                  "state": "assigned"})
+        assignment._metadata = {"etag": '"assignment-etag"', "timestamp": None}
         worker = TableEntity({"PartitionKey": self.partition, "RowKey": f"worker-{WORKER}",
                               "run_id": RUN, "kind": "worker", "worker_id": WORKER})
         worker._metadata = {"etag": '"worker-etag"', "timestamp": None}
-        with patch.object(client, "get_entity", side_effect=[gate, worker]):
+        with patch.object(client, "get_entity", side_effect=[gate, assignment, worker]):
             with patch.object(client, "_batch_send", return_value=[]) as send:
                 EnterpriseAdmission(client, self.coordination).admit(RUN, WORKER)
         args = send.call_args.args
         self.assertEqual(args[0], "fictional")
-        update, create = args[1:]
-        self.assertEqual((update.method, create.method), ("PUT", "POST"))
+        update, assigned, create = args[1:]
+        self.assertEqual((update.method, assigned.method, create.method), ("PUT", "PUT", "POST"))
         self.assertEqual(update.headers["If-Match"], '"fictional-etag"')
+        self.assertEqual(assigned.headers["If-Match"], '"assignment-etag"')
         self.assertIn(self.partition, update.url)
         self.assertEqual(json.loads(create.content)["PartitionKey"], self.partition)
 
@@ -487,6 +533,122 @@ class EnterpriseAdmissionTests(unittest.TestCase):
                 lambda current: (None, [unversioned]), lambda response: response)):
             with self.assertRaisesRegex(EnterpriseAdmissionError, "no version"):
                 self.admission.observe_workers_page(RUN, max_items=1)
+
+
+class RunBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.table = FakeAdmissionTable()
+        self.admission = _Admission(self.table, Mock())
+        self.worker_policy = EnterpriseWorkloadPolicy(**WORKER_SETTINGS)
+        self.operator_policy = EnterpriseOperatorPolicy(**OPERATOR_SETTINGS)
+        self.worker = self.worker_policy.authorize_validated_claims(claims_for(WORKER_SETTINGS))
+        other = {**WORKER_SETTINGS, "principal_id": "c3d4e5f6-3333-4444-8555-666677778888"}
+        self.other = EnterpriseWorkloadPolicy(**other).authorize_validated_claims(claims_for(other))
+
+    def rows(self):
+        return {key: (dict(row), version) for key, (row, version) in self.table.rows.items()}
+
+    def test_assigned_worker_is_admitted_only_into_its_own_run(self):
+        self.admission.create_run(RUN, OPERATOR, [self.worker.worker_id], 1)
+        self.admission.create_run(OTHER_RUN, OPERATOR, [self.other.worker_id], 1)
+        before = self.rows()
+        with self.assertRaisesRegex(EnterpriseAdmissionError, "not assigned"):
+            self.admission.admit_authorized(OTHER_RUN, self.worker)
+        self.assertEqual(self.rows(), before)
+        with self.assertRaises(EnterpriseAdmissionError):  # a run no operator registered
+            self.admission.admit_authorized("f" * 32, self.worker)
+        self.assertEqual(self.rows(), before)
+        self.admission.admit_authorized(RUN, self.worker)
+        self.assertEqual(self.admission.observe_worker(RUN, self.worker.worker_id)["observation"], "recorded")
+        self.assertNotIn((f"admission-{OTHER_RUN}", f"worker-{self.worker.worker_id}"), self.table.rows)
+
+    def test_unassigned_worker_is_refused_without_writes(self):
+        self.admission.create_run(RUN, OPERATOR, [self.other.worker_id], 1)
+        before = self.rows()
+        with self.assertRaisesRegex(EnterpriseAdmissionError, "not assigned"):
+            self.admission.admit_authorized(RUN, self.worker)
+        self.assertEqual(self.rows(), before)
+
+    def test_draining_run_refuses_even_assigned_workers(self):
+        self.admission.create_run(RUN, OPERATOR, [self.worker.worker_id], 1)
+        self.admission.drain(RUN, OPERATOR)
+        before = self.rows()
+        with self.assertRaisesRegex(EnterpriseAdmissionError, "closed"):
+            self.admission.admit_authorized(RUN, self.worker)
+        self.assertEqual(self.rows(), before)
+
+    def test_worker_cap_is_enforced_atomically(self):
+        self.admission.create_run(RUN, OPERATOR, [self.worker.worker_id, self.other.worker_id], 1)
+        self.admission.admit_authorized(RUN, self.worker)
+        with self.assertRaisesRegex(EnterpriseAdmissionError, "cap"):
+            self.admission.admit_authorized(RUN, self.other)
+        self.assertEqual(self.table.rows[(f"admission-{RUN}", "gate")][0]["admitted"], 1)
+
+    def test_workers_cannot_create_or_drain_runs(self):
+        for forged in (self.worker, None, WORKER, SimpleNamespace(operator_id="x", worker_id=WORKER)):
+            with self.subTest(forged=forged):
+                with self.assertRaisesRegex(EnterpriseAdmissionError, "operator"):
+                    self.admission.create_run(RUN, forged, [WORKER], 1)
+                with self.assertRaisesRegex(EnterpriseAdmissionError, "operator"):
+                    self.admission.drain(RUN, forged)
+        self.assertEqual(self.table.rows, {})
+        with self.assertRaises(EnterpriseWorkloadPolicyError):
+            AuthorizedOperator(object(), "t", "p", "c")
+        with self.assertRaises(EnterpriseWorkloadPolicyError):
+            self.operator_policy.authorize_validated_claims(claims_for(WORKER_SETTINGS))  # worker token
+        with self.assertRaises(EnterpriseWorkloadPolicyError):
+            self.worker_policy.authorize_validated_claims(claims_for(OPERATOR_SETTINGS))  # operator token
+        with self.assertRaises(EnterpriseWorkloadPolicyError):  # right identity, worker role only
+            self.operator_policy.authorize_validated_claims(
+                {**claims_for(OPERATOR_SETTINGS), "roles": ["Worker.Admit"]})
+        with self.assertRaises(EnterpriseAdmissionError):
+            self.admission.admit_authorized(RUN, OPERATOR)
+
+    def test_role_separation_is_required_by_configuration(self):
+        require_role_separation(self.worker_policy, self.operator_policy)
+        for overrides in ({"role": "Worker.Admit"}, {"principal_id": WORKER_SETTINGS["principal_id"]},
+                          {"client_id": WORKER_SETTINGS["client_id"]}):
+            with self.subTest(overrides=overrides), self.assertRaises(EnterpriseWorkloadPolicyError):
+                require_role_separation(self.worker_policy,
+                                        EnterpriseOperatorPolicy(**{**OPERATOR_SETTINGS, **overrides}))
+        with self.assertRaises(EnterpriseWorkloadPolicyError):
+            require_role_separation(self.operator_policy, self.worker_policy)
+
+    def test_run_registration_is_validated_and_immutable(self):
+        for workers, cap in (([], 1), ("b" * 32, 1), ([WORKER, WORKER], 1), (["bad"], 1), ([WORKER], 0),
+                             ([WORKER], 2), ([WORKER], True), ([OPERATOR.worker_id], 1),
+                             (["%032x" % number for number in range(1, 100)], 1)):
+            with self.subTest(workers=workers, cap=cap), self.assertRaises(EnterpriseAdmissionError):
+                self.admission.create_run(RUN, OPERATOR, workers, cap)
+        self.assertEqual(self.table.rows, {})
+        self.admission.create_run(RUN, OPERATOR, [WORKER], 1)
+        before = self.rows()
+        with self.assertRaisesRegex(EnterpriseAdmissionError, "reconcile"):
+            self.admission.create_run(RUN, OPERATOR, [WORKER, "c" * 32], 2)  # cannot widen an existing run
+        self.assertEqual(self.rows(), before)
+
+    def test_invalid_assignment_or_gate_records_fail_closed(self):
+        self.admission.create_run(RUN, OPERATOR, [self.worker.worker_id], 1)
+        partition = f"admission-{RUN}"
+        for key, field, value in (("gate", "max_workers", 0), ("gate", "admitted", 2), ("gate", "admitted", True),
+                                  ("gate", "created_by", ""), (f"assigned-{self.worker.worker_id}", "kind", "gate"),
+                                  (f"assigned-{self.worker.worker_id}", "state", "other")):
+            with self.subTest(key=key, field=field, value=value):
+                row, version = self.table.rows[(partition, key)]
+                self.table.rows[(partition, key)] = ({**row, field: value}, version)
+                before = self.rows()
+                with self.assertRaises(EnterpriseAdmissionError):
+                    self.admission.admit_authorized(RUN, self.worker)
+                self.assertEqual(self.rows(), before)
+                self.table.rows[(partition, key)] = (row, version)
+
+    def test_replay_of_an_admitted_identity_is_still_refused(self):
+        self.admission.create_run(RUN, OPERATOR, [self.worker.worker_id, self.other.worker_id], 2)
+        self.admission.admit_authorized(RUN, self.worker)
+        before = self.rows()
+        with self.assertRaisesRegex(EnterpriseAdmissionError, "unconfirmed"):
+            self.admission.admit_authorized(RUN, self.worker)
+        self.assertEqual(self.rows(), before)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from math import isfinite
 from threading import Event, Lock
 from time import monotonic
 
+from enterprise_heartbeat import ClaimHeartbeat, HeartbeatConfig
 from enterprise_storage import (EnterpriseStorageError, ReconciliationEvidence, _run_id,
                                 decode_work_message)
 from enterprise_write_guard import WriteGuard
@@ -199,7 +200,21 @@ def _quarantine_after_failure(storage, claim, coordination, error, *, reason, la
                              [error, quarantine_error]) from None
 
 
-def process_work_message(storage, content, *, coordination, process_document, process_email):
+def _validate_heartbeat(heartbeat, visibility_timeout=None, renewal_interval=None):
+    """The heartbeat must be a validated config that matches the lease and renewal actually used."""
+    if heartbeat is None:
+        return
+    if not isinstance(heartbeat, HeartbeatConfig):
+        raise EnterpriseWorkerError("A validated heartbeat configuration is required")
+    if visibility_timeout is not None and heartbeat.lease_seconds != visibility_timeout:
+        raise EnterpriseWorkerError("The heartbeat lease must equal the message visibility timeout")
+    if renewal_interval is not None and heartbeat.interval_seconds > renewal_interval:
+        raise EnterpriseWorkerError("The heartbeat interval must not exceed the renewal interval")
+
+
+def process_work_message(storage, content, *, coordination, process_document, process_email,
+                         heartbeat=None):
+    _validate_heartbeat(heartbeat)
     try:
         run_id, job_id = decode_work_message(content)
     except EnterpriseStorageError as error:
@@ -210,8 +225,12 @@ def process_work_message(storage, content, *, coordination, process_document, pr
         return {"status": "not_claimed"}
     claim = replace(claim, guard=WriteGuard(storage, claim, coordination))
     try:
-        return _process_claim(storage, claim, run_id, job_id, coordination,
-                              process_document, process_email)
+        if heartbeat is None:
+            return _process_claim(storage, claim, run_id, job_id, coordination,
+                                  process_document, process_email)
+        with ClaimHeartbeat(storage, claim, claim.guard, heartbeat):
+            return _process_claim(storage, claim, run_id, job_id, coordination,
+                                  process_document, process_email)
     finally:
         claim.guard.tombstone()
 
@@ -341,15 +360,16 @@ def _renew_until_stopped(receipt, stopped, visibility_timeout, renewal_interval)
 
 
 def process_owned_work_message(storage, receipt, *, process_document, process_email,
-                               visibility_timeout=None, renewal_interval=None):
+                               visibility_timeout=None, renewal_interval=None, heartbeat=None):
     _validate_renewal(visibility_timeout, renewal_interval)
+    _validate_heartbeat(heartbeat, visibility_timeout, renewal_interval)
     if renewal_interval is not None and not receipt.has_visibility_deadline:
         raise EnterpriseWorkerError("Periodic renewal requires a tracked visibility deadline")
     try:
         if renewal_interval is None:
             result = process_work_message(
                 storage, receipt.content, coordination=receipt,
-                process_document=process_document, process_email=process_email)
+                process_document=process_document, process_email=process_email, heartbeat=heartbeat)
         else:
             stopped = Event()
             with ThreadPoolExecutor(max_workers=1, thread_name_prefix="enterprise-renewal") as executor:
@@ -359,7 +379,8 @@ def process_owned_work_message(storage, receipt, *, process_document, process_em
                     try:
                         result = process_work_message(
                             storage, receipt.content, coordination=receipt,
-                            process_document=process_document, process_email=process_email)
+                            process_document=process_document, process_email=process_email,
+                            heartbeat=heartbeat)
                     finally:
                         stopped.set()
                 except Exception as processing_error:
@@ -379,8 +400,10 @@ def process_owned_work_message(storage, receipt, *, process_document, process_em
 
 
 def process_received_message(storage, queue, message, *, coordination, process_document, process_email,
-                             visibility_timeout=None, renewal_interval=None, visibility_started_at=None):
+                             visibility_timeout=None, renewal_interval=None, visibility_started_at=None,
+                             heartbeat=None):
     _validate_renewal(visibility_timeout, renewal_interval)
+    _validate_heartbeat(heartbeat, visibility_timeout, renewal_interval)
     if (visibility_timeout is None) != (visibility_started_at is None):
         raise EnterpriseWorkerError("Visibility timeout and receive start must be provided together")
     deadline = None
@@ -399,15 +422,16 @@ def process_received_message(storage, queue, message, *, coordination, process_d
                                  visibility_deadline=deadline)
     return process_owned_work_message(storage, receipt, process_document=process_document,
                                       process_email=process_email, visibility_timeout=visibility_timeout,
-                                      renewal_interval=renewal_interval)
+                                      renewal_interval=renewal_interval, heartbeat=heartbeat)
 
 
 def receive_and_process_one(storage, queue, *, run_id, visibility_timeout, coordination,
-                            process_document, process_email, renewal_interval=None):
+                            process_document, process_email, renewal_interval=None, heartbeat=None):
     _validate_worker_run(run_id)
     _validate_visibility_timeout(visibility_timeout)
     if renewal_interval is not None:
         _validate_renewal(visibility_timeout, renewal_interval)
+    _validate_heartbeat(heartbeat, visibility_timeout, renewal_interval)
     coordination.verify_enterprise_worker(run_id)
     visibility_started_at = monotonic()
     messages = iter(queue.receive_messages(
@@ -420,4 +444,4 @@ def receive_and_process_one(storage, queue, *, run_id, visibility_timeout, coord
     return process_received_message(storage, queue, message, coordination=coordination,
                                     process_document=process_document, process_email=process_email,
                                     visibility_timeout=visibility_timeout, renewal_interval=renewal_interval,
-                                    visibility_started_at=visibility_started_at)
+                                    visibility_started_at=visibility_started_at, heartbeat=heartbeat)

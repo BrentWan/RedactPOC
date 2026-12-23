@@ -19,7 +19,7 @@ JSON_VARIABLE = "ADMISSION_AUTHENTICATION_JSON"
 MAX_JSON_BYTES = 32 * 1024
 MAX_WORKERS = 100
 _KEYS = {"tenant_id", "issuer", "audience", "allowed_workers", "required_role", "key_hosts",
-         "key_cache_ttl_seconds", "key_refresh_interval_seconds", "replay_max_entries"}
+         "key_cache_ttl_seconds", "key_refresh_interval_seconds", "replay_max_entries", "token_id_claim"}
 _PLACEHOLDER = re.compile(r"[<>{}\[\]$%]|changeme|replace|placeholder|todo|your[_\-]|xxxx|tbd|\bnone\b|\bnull\b",
                           re.IGNORECASE)
 
@@ -104,7 +104,8 @@ def parse_admission_settings(settings):
         url = derive_jwks_url(issuer, tenant, hosts)
         policy = WorkerAuthPolicy.create(issuer=issuer, audience=audience, tenant_id=tenant,
                                          allowed_workers=_workers(settings.get("allowed_workers")),
-                                         required_role=role)
+                                         required_role=role,
+                                         token_id_claim=settings.get("token_id_claim", "jti"))
     except (SigningKeyError, ValueError) as error:
         raise AdmissionSettingsError("Admission identity settings are invalid") from error
     for guid in (policy.tenant_id, *(v for pair in policy.allowed_workers for v in pair)):
@@ -127,7 +128,8 @@ def load_admission_settings(environ=None):
         return parse_admission_settings(settings)
     names = {"ADMISSION_TENANT_ID": "tenant_id", "ADMISSION_ISSUER": "issuer",
              "ADMISSION_AUDIENCE": "audience", "ADMISSION_REQUIRED_ROLE": "required_role",
-             "ADMISSION_ALLOWED_WORKERS": "allowed_workers", "ADMISSION_KEY_HOSTS": "key_hosts"}
+             "ADMISSION_ALLOWED_WORKERS": "allowed_workers", "ADMISSION_KEY_HOSTS": "key_hosts",
+             "ADMISSION_TOKEN_ID_CLAIM": "token_id_claim"}
     settings = {name: environ[var] for var, name in names.items() if var in environ}
     if not settings:
         return None
