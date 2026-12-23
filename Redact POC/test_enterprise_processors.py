@@ -9,7 +9,7 @@ from enterprise_processors import EnterpriseProcessors
 from enterprise_storage import EnterpriseStorage
 from enterprise_worker import process_work_message
 from reset_poc import ResetError
-from run_poc import snapshot
+from run_poc import restore_snapshot, snapshot
 from test_audit_log import FakeGraph as AuditGraph, SETTINGS as AUDIT_SETTINGS
 from test_enterprise_storage import RUN, FakeContainer, FakeQueue, FakeTable
 from test_run_poc import FakeReader
@@ -143,6 +143,21 @@ class EnterpriseProcessorTests(unittest.TestCase):
         self.assertIsNone(self.store.claim(RUN, job_id))
         audit = next(iter(self.graph.items.values()))
         self.assertEqual((audit["ProcessingMode"], audit["Outcome"]), ("Enterprise", "Fail"))
+    def test_fenced_out_claim_makes_no_mailbox_or_audit_write_and_missing_guard_is_refused(self):
+        from dataclasses import replace
+        from enterprise_write_guard import FencedOutError
+        job_id = self.store.create_job(RUN, "email", EMAIL["message_id"], EMAIL, self.digest)
+        claim = self.store.claim(RUN, job_id)
+        with self.assertRaisesRegex(Exception, "no write guard"):
+            self.processors.email(claim, {}, {})
+        guard = Mock()
+        guard.check.side_effect = FencedOutError("fenced")
+        with self.assertRaises(FencedOutError):
+            self.processors.email(replace(claim, guard=guard), self.rules(), {})
+        self.assertEqual((self.graph.email_writes, len(self.graph.items)), (0, 0))
+
+    def rules(self):
+        return restore_snapshot(self.store.read_snapshot(RUN, self.digest))[0]
 
 
 if __name__ == "__main__":

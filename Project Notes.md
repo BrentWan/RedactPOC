@@ -118,6 +118,42 @@ packages in the session folder. Nothing deployed or connected to Azure.
 - **Needs the user:** pilot approval, tenant/region, real prices, measured
   batches, independent security review.
 
+### Enterprise progress - 23 Dec 2026, round 3 (local only)
+
+Suites: Redact POC 1,137 OK (40 skipped, Azurite-gated), Coordinator 61 OK,
+enterprise_deploy 8 OK, Function 23 OK. Nothing deployed or cloud-connected.
+
+- **Coordinator:** `jwks_fetcher.py` (stdlib https, allow-listed host, TLS
+  verify, size cap, same-host redirects); route builds auth from valid
+  `ADMISSION_AUTHENTICATION` settings only, goes through
+  `authenticate_admission_request` (replay + logging), invalid/replayed 401,
+  valid token still 503 (admission storage not connected). Package now
+  includes all identity modules. Open: live Entra/TLS validation, shared
+  replay store, pin `cryptography`, Entra tokens usually carry `uti` not `jti`,
+  no identity-to-run binding (any permitted worker can admit into any run id).
+- **Readers/marker:** `enterprise_readers.py` (read-only audit/SharePoint/
+  mailbox, exhaustive paging), `enterprise_lease_probe.py`, verifier aligned
+  to the real audit schema (`Outcome`), `cloud_lock.release_enterprise` is the
+  only marker-clear path. Open: heartbeat/visibility writer, indexed Main
+  Server ID column, live Graph validation.
+- **Storage/lifecycle:** `changed_at` timestamps, paged job listing, checkpoint
+  and ledger APIs, bucketed streaming `verify()`; 50k-job test under 15 MB.
+  Open: discovery holds all ids in memory, several full-table passes,
+  not tested on Azure.
+- **Security review (Finding 1, medium) fixed:** `enterprise_write_guard.py`
+  re-checks token+fence before every external write; sweeper records a
+  quiet period; "absent" counts only after the quiet period and a current
+  holder-stopped probe. Residual: check-to-write gap only bounded by
+  `quiet_seconds`, non-atomic audit create, clock skew unmodelled.
+  Finding 2 (replay not invoked by route) fixed by the route change above.
+- **Cost:** `enterprise_cost_report.py` (actual vs modelled, user-supplied
+  price table, no built-in prices) and `pilot_plan` (refuses extrapolation
+  on <3 batches or <1,000 files). Not wired into lifecycle.
+- **Azurite blob:** 13 snapshot tests passed on Azurite 3.38; emulator only,
+  digest held in table rows so needs immutable storage/trust anchor in prod.
+- **Still needs the user:** pilot approval, tenant/region, real prices,
+  measured batches, run-binding decision, independent review of the fix.
+
 ### Current POC and handover cautions
 
 - The user's screenshot showed audit 930 as Success after a retry; its

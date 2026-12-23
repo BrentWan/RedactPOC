@@ -172,15 +172,17 @@ class AdmissionRouteTests(unittest.TestCase):
         return self.function_app.admissions(request).status_code
 
     def test_route_fails_closed_unless_authentication_is_configured(self):
-        valid = {"authorization": "Bearer " + make_token()}
+        valid = {"authorization": "Bearer " + make_token({"jti": "route-1"})}
         self.assertEqual(self.call(valid), 503)
-        configured = {"policy": policy(), "key_set": KEYS}
+        from replay_guard import ReplayGuard
+        configured = {"policy": policy(), "key_set": KEYS, "replay_guard": ReplayGuard(lambda: NOW)}
         with mock.patch.object(self.function_app, "ADMISSION_AUTHENTICATION", configured), \
                 mock.patch.object(self.function_app.time, "time", return_value=NOW):
             self.assertEqual(self.call({}), 401)
             self.assertEqual(self.call({"x-ms-client-principal": "fictional", "x-worker-id": "w1"}), 401)
             self.assertEqual(self.call({"authorization": "Bearer " + make_token(sign=False)}), 401)
             self.assertEqual(self.call(valid), 503)  # authenticated, but admission is not connected
+            self.assertEqual(self.call(valid), 401)  # replayed
         with mock.patch.object(self.function_app, "ADMISSION_AUTHENTICATION", {"policy": None}):
             self.assertEqual(self.call(valid), 401)
 

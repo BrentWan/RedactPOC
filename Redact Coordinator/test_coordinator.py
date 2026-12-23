@@ -16,6 +16,9 @@ TENANT = "00000000-0000-0000-0000-000000000001"
 COORDINATOR = "00000000-0000-0000-0000-000000000002"
 WORKER = "00000000-0000-0000-0000-000000000003"
 PRINCIPAL = "00000000-0000-0000-0000-000000000004"
+PACKAGED = {"function_app.py", "coordinator_storage.py", "worker_identity.py", "signing_keys.py",
+            "jwks_fetcher.py", "admission_settings.py", "replay_guard.py", "admission_identity.py",
+            "host.json", "requirements.txt"}
 
 
 class CoordinatorTests(unittest.TestCase):
@@ -41,17 +44,14 @@ class CoordinatorTests(unittest.TestCase):
             target = Path(directory) / "coordinator"
             build(target)
             self.assertEqual({path.name for path in target.iterdir()},
-                             {"function_app.py", "coordinator_storage.py", "worker_identity.py", "host.json",
-                              "requirements.txt"})
+                             PACKAGED)
             subprocess.run([sys.executable, "-B", "-c",
                             "import coordinator_storage; from function_app import app; "
                             "assert len(app.get_functions()) == 1"],
                            cwd=target, check=True, capture_output=True, text=True)
             with self.assertRaises(FileExistsError):
                 build(target)
-            self.assertEqual({path.name for path in target.iterdir()},
-                             {"function_app.py", "coordinator_storage.py", "worker_identity.py", "host.json",
-                              "requirements.txt"})
+            self.assertEqual({path.name for path in target.iterdir()}, PACKAGED)
 
     def test_auth_preview_requires_matching_application_and_principal(self):
         result = preview_auth_settings(cloud="global", tenant_id=TENANT, coordinator_app_id=COORDINATOR,

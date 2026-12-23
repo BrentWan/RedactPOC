@@ -6,7 +6,9 @@ from pathlib import Path
 
 
 PROJECT = Path(__file__).resolve().parent
-FILES = ("function_app.py", "coordinator_storage.py", "worker_identity.py", "host.json", "requirements.txt")
+FILES = ("function_app.py", "coordinator_storage.py", "worker_identity.py", "signing_keys.py",
+         "jwks_fetcher.py", "admission_settings.py", "replay_guard.py", "admission_identity.py",
+         "host.json", "requirements.txt")
 
 
 def build(destination):

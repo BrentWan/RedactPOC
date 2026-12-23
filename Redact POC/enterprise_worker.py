@@ -1,13 +1,14 @@
 """Unconnected Enterprise worker lifecycle; not a live processing entry point."""
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 from threading import Event, Lock
 from time import monotonic
 
 from enterprise_storage import (EnterpriseStorageError, ReconciliationEvidence, _run_id,
                                 decode_work_message)
+from enterprise_write_guard import WriteGuard
 from run_poc import restore_snapshot
 
 
@@ -187,6 +188,9 @@ class WorkMessageReceipt:
 
 
 def _quarantine_after_failure(storage, claim, coordination, error, *, reason, label):
+    guard = getattr(claim, "guard", None)
+    if guard is not None:
+        guard.tombstone()  # no further effect from this holder, whatever the quarantine outcome
     try:
         coordination.verify_enterprise_worker(claim.run_id)
         storage.quarantine_failed_claim(claim, reason=reason)
@@ -204,6 +208,15 @@ def process_work_message(storage, content, *, coordination, process_document, pr
     claim = storage.claim(run_id, job_id)
     if claim is None:
         return {"status": "not_claimed"}
+    claim = replace(claim, guard=WriteGuard(storage, claim, coordination))
+    try:
+        return _process_claim(storage, claim, run_id, job_id, coordination,
+                              process_document, process_email)
+    finally:
+        claim.guard.tombstone()
+
+
+def _process_claim(storage, claim, run_id, job_id, coordination, process_document, process_email):
     try:
         snapshot = storage.read_snapshot(run_id, claim.snapshot_digest)
         rules, lists = restore_snapshot(snapshot)
@@ -269,11 +282,15 @@ def settle_duplicate_delivery(storage, queue, message, *, run_id, coordination):
     return {"status": "duplicate_acknowledged", **settled}
 
 
-def quarantine_interrupted_claim(storage, *, run_id, job_id, coordination, reason="interrupted_claim"):
+def quarantine_interrupted_claim(storage, *, run_id, job_id, coordination, reason="interrupted_claim",
+                                 quiet_seconds=None):
     """Fence an unproven claim into reconciliation; this is not a retry or a stopped-worker finding."""
     _validate_worker_run(run_id)
     coordination.verify_enterprise_worker(run_id)
-    storage.quarantine_uncertain_claim(run_id, job_id, reason=reason)
+    if quiet_seconds is None:
+        storage.quarantine_uncertain_claim(run_id, job_id, reason=reason)
+    else:
+        storage.quarantine_uncertain_claim(run_id, job_id, reason=reason, quiet_seconds=quiet_seconds)
     return {"status": "reconciliation"}
 
 

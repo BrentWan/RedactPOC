@@ -31,6 +31,12 @@ class MonitoringTests(unittest.TestCase):
         s = status_summary([{"item_id": "a", "state": "queued", "updated_at": NOW}], NOW, 10)
         self.assertIsNone(s["eta_hours"])
 
+    def test_streaming_input_unknown_age_and_capped_lists(self):
+        items = ({"item_id": f"i{n}", "state": "claimed",
+                  "updated_at": float("-inf") if n % 2 else NOW} for n in range(10))
+        s = status_summary(items, NOW, 60, max_listed=2)
+        self.assertEqual((s["stuck_count"], len(s["stuck"]), s["blocked_count"]), (5, 2, 0))
+
     def test_retention(self):
         arts = [
             {"name": "old", "kind": "manifest", "created_at": NOW - 10 * 86400},

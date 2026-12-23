@@ -3,21 +3,16 @@
 Local and unconnected: every transport (Table, Queue, snapshot container, audit
 Graph) is injected, so tests use in-memory fakes. Nothing here authorizes
 processing, recovery or Enterprise marker release; it only records, reads and
-reports what storage and the audit index show.
+reports what storage and the audit index show. Checkpoints, the manifest ledger
+and job listings all go through storage; adapters write no partitions themselves.
 """
-import json
-
-from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
-from azure.core import MatchConditions
-from azure.data.tables import UpdateMode
+from azure.core.exceptions import ResourceNotFoundError
 
 from enterprise_audit_delta import AuditDeltaObservation
 from enterprise_audit_delta_reader import AuditDeltaReader, AuditDeltaResyncRequired
 from enterprise_discovery import DiscoveryError
 from enterprise_identity import enterprise_job_id
 from enterprise_storage import EnterpriseStorageError
-
-MAX_LEDGER_CHARS = 30000  # keeps a manifest's id list inside one Table string property
 
 # Held jobs whose destination work is finished; every other held status is not.
 HELD_TERMINAL = {"uncertain": "uncertain", "to_be_checked": "uncertain", "existing": "skipped"}
@@ -40,19 +35,22 @@ def entry_job_id(entry):
 
 
 def outcome_state(observed):
-    """Map storage's observe_job result to a completion/monitoring state.
+    """Map a storage job observation or listing summary to a completion/monitoring state.
 
     Only a committed completed/held result is terminal. reconciliation, awaiting_*,
-    stopped, and held-without-status stay non-terminal so they are never counted complete.
+    stopped, held-without-status and a terminal row with an in-flight write intent stay
+    non-terminal so they are never counted complete.
     """
     state, status = observed["state"], observed.get("processing_status")
+    if state in ("completed", "held") and observed.get("intent") == "in_flight":
+        return "held_unverified"
     if state == "completed":
         return "succeeded" if status == "success" else "held_unverified"
     if state == "held":
         if status in HELD_TERMINAL:
             return HELD_TERMINAL[status]
         return f"held:{status}" if status else "held_unverified"
-    return state  # pending, claimed, reconciliation
+    return state  # pending, claimed, reconciliation, invalid_record
 
 
 class EntrySource:
@@ -74,37 +72,34 @@ class EntrySource:
 
 
 class TableCheckpointStore:
-    """Discovery checkpoint kept as one conditionally replaced Table entity."""
+    """Discovery checkpoint held in storage, written only if unchanged since it was loaded."""
 
-    def __init__(self, table, run_id):
-        self._table = table
-        self._keys = {"PartitionKey": f"checkpoint-{run_id}", "RowKey": "discovery"}
-
-    def _get(self):
-        try:
-            return self._table.get_entity(partition_key=self._keys["PartitionKey"],
-                                          row_key=self._keys["RowKey"])
-        except ResourceNotFoundError:
-            return None
+    def __init__(self, storage, run_id, name="discovery"):
+        self._storage = storage
+        self._run_id = run_id
+        self._name = name
+        self._version = None
+        self._loaded = False
 
     def load(self):
-        entity = self._get()
-        return None if entity is None else json.loads(entity["value"])
+        try:
+            record = self._storage.read_checkpoint(self._run_id, self._name)
+        except EnterpriseStorageError as error:
+            raise DiscoveryError(str(error)) from None
+        self._loaded = True
+        self._version = None if record is None else record.version
+        return None if record is None else record.value
 
     def save(self, checkpoint):
-        existing = self._get()
-        entity = {**self._keys, "value": json.dumps(checkpoint, sort_keys=True)}
+        if not self._loaded:
+            self.load()
         try:
-            if existing is None:
-                self._table.create_entity(entity=entity)
-                return
-            if checkpoint["pages"] < json.loads(existing["value"])["pages"]:
-                raise DiscoveryError("The checkpoint would move backwards; reconcile")
-            self._table.update_entity(entity=entity, mode=UpdateMode.REPLACE,
-                                      etag=existing.metadata["etag"],
-                                      match_condition=MatchConditions.IfNotModified)
-        except (ResourceExistsError, ResourceModifiedError):
-            raise DiscoveryError("The checkpoint changed concurrently; reconcile") from None
+            record = self._storage.write_checkpoint(
+                self._run_id, self._name, checkpoint, progress=checkpoint["pages"],
+                expected_version=self._version)
+        except EnterpriseStorageError as error:
+            raise DiscoveryError(str(error)) from None
+        self._version = record.version
 
 
 class StorageManifestLedger:
@@ -114,28 +109,19 @@ class StorageManifestLedger:
     verification reports as missing rather than staged work nobody is tracking.
     """
 
-    def __init__(self, storage, table, run_id, snapshot_digest, entry_source, max_items=100):
+    def __init__(self, storage, run_id, snapshot_digest, entry_source, max_items=100):
         self._storage = storage
-        self._table = table
         self._run_id = run_id
         self._digest = snapshot_digest
         self._entries = entry_source
-        self._partition = f"ledger-{run_id}"
         self._max_items = max_items
 
     def record(self, manifest_key, item_ids, page=0):
         ids = list(item_ids)
-        payload = json.dumps(ids)
-        if len(payload) > MAX_LEDGER_CHARS:
-            raise DiscoveryError("The manifest is too large for one ledger row; use a smaller manifest")
-        row = {"PartitionKey": self._partition, "RowKey": manifest_key,
-               "item_ids": payload, "page": page}
         try:
-            self._table.create_entity(entity=row)
-        except ResourceExistsError:
-            existing = self._table.get_entity(partition_key=self._partition, row_key=manifest_key)
-            if existing["item_ids"] != payload or existing["page"] != page:
-                raise DiscoveryError("A recorded manifest differs from its replay; reconcile") from None
+            self._storage.record_ledger_entry(self._run_id, manifest_key, ids, page)
+        except EnterpriseStorageError as error:
+            raise DiscoveryError(str(error)) from None
         try:
             entries = [self._entries.entries[i] for i in ids]
         except KeyError:
@@ -145,20 +131,23 @@ class StorageManifestLedger:
                 self._run_id, snapshot_digest=self._digest,
                 entries=entries[start:start + self._max_items], max_items=self._max_items)
 
-    def _rows(self):
-        return self._table.query_entities("PartitionKey eq @partition",
-                                          parameters={"partition": self._partition})
-
     def item_pages(self):
+        """Map of item id -> earliest page; holds every id, so discovery is its only bulk user."""
         owners = {}
-        for row in self._rows():
-            page = row["page"]
-            for item_id in json.loads(row["item_ids"]):
-                owners[item_id] = min(owners.get(item_id, page), page)
+        for entry in self._storage.iter_ledger_entries(self._run_id):
+            for item_id in entry.item_ids:
+                owners[item_id] = min(owners.get(item_id, entry.page), entry.page)
         return owners
 
+    def iter_item_ids(self, prefix=""):
+        """Stream recorded ids, optionally only those starting with prefix, holding none."""
+        for entry in self._storage.iter_ledger_entries(self._run_id):
+            for item_id in entry.item_ids:
+                if item_id.startswith(prefix):
+                    yield item_id
+
     def discovered_item_ids(self):
-        return list(dict.fromkeys(i for row in self._rows() for i in json.loads(row["item_ids"])))
+        return list(dict.fromkeys(self.iter_item_ids()))
 
 
 class StorageDispatchQueue:
@@ -179,28 +168,13 @@ class StorageDispatchQueue:
         return published
 
 
-class StateAgeTracker:
-    """Ages observed states. Storage exposes no change time, so age is since first observation.
-
-    That under-reports true age after a monitor restart, which errs toward "not yet stuck".
-    """
-
-    def __init__(self):
-        self._seen = {}
-
-    def observe(self, item_id, state, now):
-        previous = self._seen.get(item_id)
-        if previous is None or previous[0] != state:
-            self._seen[item_id] = (state, now)
-        return self._seen[item_id][1]
-
-
 class StorageOutcomes:
-    """Reads job states for the discovered ids from storage."""
+    """Reads job states from storage, by point read or by streaming the paged job listing."""
 
-    def __init__(self, storage, run_id):
+    def __init__(self, storage, run_id, page_size=500):
         self._storage = storage
         self._run_id = run_id
+        self._page_size = page_size
 
     def states(self, job_ids):
         """Yield (job_id, state); a job with no record is omitted so it reports as missing."""
@@ -212,10 +186,18 @@ class StorageOutcomes:
             except EnterpriseStorageError:
                 yield job_id, "invalid_record"  # never terminal
 
-    def monitoring_items(self, job_ids, tracker, now):
-        return [{"item_id": job_id, "state": state,
-                 "updated_at": tracker.observe(job_id, state, now)}
-                for job_id, state in self.states(job_ids)]
+    def listing(self, first_shard=0, end_shard=256):
+        """Stream (job_id, state, summary); one Table page is in memory at a time."""
+        for job in self._storage.iter_jobs(self._run_id, page_size=self._page_size,
+                                           first_shard=first_shard, end_shard=end_shard):
+            yield job["job_id"], outcome_state(job), job
+
+    def monitoring_items(self):
+        """Stream monitoring items aged from storage change times; an unknown time ages as infinite."""
+        for job_id, state, job in self.listing():
+            changed = job["changed_at"]
+            yield {"item_id": job_id, "state": state,
+                   "updated_at": float("-inf") if changed is None else changed.timestamp()}
 
 
 class AuditIndexSync:

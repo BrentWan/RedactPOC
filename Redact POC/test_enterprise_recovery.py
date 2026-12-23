@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -8,7 +9,7 @@ from azure.core.exceptions import AzureError
 from enterprise_storage import (RESOLVABLE_STATUSES, EnterpriseStorage, EnterpriseStorageError,
                                 ReconciliationEvidence)
 from enterprise_sweeper import sweep_stale_claims
-from enterprise_verifier import DestinationVerifier
+from enterprise_verifier import DestinationVerifier, expected_email_name
 from enterprise_worker import (HELD_STATUSES, EnterpriseWorkerError, process_work_message,
                                quarantine_interrupted_claim, reconcile_job,
                                release_enterprise_marker, settle_duplicate_delivery,
@@ -16,6 +17,8 @@ from enterprise_worker import (HELD_STATUSES, EnterpriseWorkerError, process_wor
 from run_poc import snapshot
 from test_enterprise_storage import EMAIL, RUN, SOURCE, FakeContainer, FakeQueue, FakeTable
 from test_run_poc import FakeReader
+
+QUIET = 300
 
 
 class PagedRows:
@@ -52,7 +55,8 @@ class RecoveryTests(unittest.TestCase):
         self.table = FakeTable()
         plain = self.table.query_entities
         self.table.query_entities = lambda *args, **kwargs: PagedRows(plain(*args, **kwargs))
-        self.store = EnterpriseStorage(self.table, FakeQueue(), FakeContainer())
+        self.now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        self.store = EnterpriseStorage(self.table, FakeQueue(), FakeContainer(), clock=lambda: self.now)
         self.digest = self.store.write_snapshot(RUN, snapshot(FakeReader())[3])
         self.coordination = Mock()
         self.document = Mock()
@@ -362,17 +366,20 @@ class RecoveryTests(unittest.TestCase):
             verify_marker_release(self.store, run_id=RUN, expected_job_count=1,
                                   coordination=self.coordination)
 
-    def reconciling(self):
+    def reconciling(self, elapse=True):
         self.interrupted()
-        self.store.quarantine_uncertain_claim(RUN, self.job_id)
+        self.store.quarantine_uncertain_claim(RUN, self.job_id, quiet_seconds=QUIET)
+        if elapse:
+            self.now += timedelta(seconds=QUIET + 1)
 
-    def verifier(self, audit=None, outputs=None, effects=None):
+    def verifier(self, audit=None, outputs=None, effects=None, probe="expired"):
         listing = lambda items: {"complete": True, "items": items or []}
         return DestinationVerifier(
             self.store,
             audit=SimpleNamespace(find_records=Mock(return_value=listing(audit))),
             sharepoint=SimpleNamespace(find_outputs=Mock(return_value=listing(outputs))),
-            mailbox=SimpleNamespace(find_effects=Mock(return_value=listing(effects))))
+            mailbox=SimpleNamespace(find_effects=Mock(return_value=listing(effects))),
+            holder_probe=lambda *args: probe, now=lambda: self.now)
 
     def reconcile(self, verifier):
         return reconcile_job(self.store, run_id=RUN, job_id=self.job_id,
@@ -423,13 +430,20 @@ class RecoveryTests(unittest.TestCase):
         email_id = self.store.create_job(RUN, "email", "message", EMAIL, self.digest)
         claim = self.store.claim(RUN, email_id)
         self.store.begin_write_intent(claim)
-        self.store.quarantine_uncertain_claim(RUN, email_id)
-        final, done = {"status": "success", "final": True}, {"id": "x", "complete": True}
+        self.store.quarantine_uncertain_claim(RUN, email_id, quiet_seconds=QUIET)
+        self.now += timedelta(seconds=QUIET + 1)
+        final = {"status": "success", "final": True}
+        done = {"id": "x", "complete": True, "name": expected_email_name(EMAIL, f"E{RUN}_{email_id}")}
+        effect = {"id": "x", "complete": True}
         with self.assertRaises(EnterpriseWorkerError):
             reconcile_job(self.store, run_id=RUN, job_id=email_id, coordination=self.coordination,
                           verifier=self.verifier(audit=[final], outputs=[done]))
+        with self.assertRaises(EnterpriseWorkerError):  # not the deterministic name
+            reconcile_job(self.store, run_id=RUN, job_id=email_id, coordination=self.coordination,
+                          verifier=self.verifier(audit=[final], outputs=[{**done, "name": "other.eml"}],
+                                                 effects=[effect]))
         result = reconcile_job(self.store, run_id=RUN, job_id=email_id, coordination=self.coordination,
-                               verifier=self.verifier(audit=[final], outputs=[done], effects=[done]))
+                               verifier=self.verifier(audit=[final], outputs=[done], effects=[effect]))
         self.assertEqual(result, {"status": "completed"})
 
     def test_verifier_does_not_conclude_for_a_job_outside_reconciliation(self):
@@ -476,8 +490,9 @@ class RecoveryTests(unittest.TestCase):
     def test_sweep_then_verify_round_trip_is_the_only_way_back(self):
         self.interrupted()
         sweep_stale_claims(self.store, run_id=RUN, coordination=self.coordination,
-                           lease_probe=lambda *args: "expired")
+                           lease_probe=lambda *args: "expired", quiet_seconds=QUIET)
         self.assertIsNone(self.store.claim(RUN, self.job_id))
+        self.now += timedelta(seconds=QUIET + 1)
         self.assertEqual(self.reconcile(self.verifier()), {"status": "pending"})
         self.assertIsNotNone(self.store.claim(RUN, self.job_id))
 

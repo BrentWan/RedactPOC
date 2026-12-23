@@ -5,10 +5,11 @@ import json
 import re
 import uuid
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 from azure.data.tables import UpdateMode
 
 from enterprise_identity import enterprise_job_id
@@ -28,6 +29,8 @@ class EnterpriseClaim:
     source: dict
     snapshot_digest: str
     fence: int = 0
+    # Optional write guard attached by the worker; effects call guard.check() immediately before writing.
+    guard: object = field(default=None, compare=False, repr=False)
 
 
 RECONCILIATION_REASONS = ("metadata_conflict", "processor_failure", "snapshot_failure",
@@ -41,6 +44,24 @@ RESOLVABLE_STATUSES = {
     "awaiting_label_policy", "awaiting_label_review", "awaiting_label_assignment",
 }
 INTENT_STATES = ("", "in_flight", "committed")
+JOB_STATES = ("pending", "claimed", "completed", "held", "reconciliation")
+MAX_PAGE_SIZE = 1000
+CHANGED_AT_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+MAX_RECORD_CHARS = 30000  # keeps a checkpoint or ledger payload inside one Table string property
+
+
+@dataclass(frozen=True)
+class StoredRecord:
+    """A checkpoint read with the version a conditional write must present."""
+    value: dict
+    version: str
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    key: str
+    item_ids: tuple
+    page: int
 
 
 @dataclass(frozen=True)
@@ -76,6 +97,33 @@ def _json(value):
 
 def _job_keys(run_id, job_id):
     return f"{_run_id(run_id)}-{_digest(job_id)[:2]}", job_id
+
+
+def _record_name(value):
+    if not isinstance(value, str) or re.fullmatch(r"[A-Za-z0-9._-]{1,200}", value) is None:
+        raise EnterpriseStorageError("A valid record name is required")
+    return value
+
+
+def _page_size(value):
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_PAGE_SIZE:
+        raise EnterpriseStorageError("A page limit between 1 and 1000 is required")
+    return value
+
+
+def _shard_range(first_shard, end_shard):
+    if (any(isinstance(value, bool) or not isinstance(value, int) for value in (first_shard, end_shard))
+            or not 0 <= first_shard < end_shard <= 256):
+        raise EnterpriseStorageError("A valid shard range within 0 and 256 is required")
+
+
+def _parse_changed_at(value):
+    try:
+        if not isinstance(value, str):
+            raise ValueError
+        return datetime.strptime(value, CHANGED_AT_FORMAT).replace(tzinfo=timezone.utc)
+    except ValueError:
+        raise EnterpriseStorageError("The job change time is invalid; reconcile") from None
 
 
 def _table_continuation(value):
@@ -138,10 +186,17 @@ def _source_payload(source):
 
 
 class EnterpriseStorage:
-    def __init__(self, table, queue, snapshot_container):
+    def __init__(self, table, queue, snapshot_container, clock=None):
         self.table = table
         self.queue = queue
         self.snapshot_container = snapshot_container
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+
+    def _now(self):
+        value = self._clock()
+        if not isinstance(value, datetime) or value.tzinfo is None:
+            raise EnterpriseStorageError("The storage clock must return a timezone-aware datetime")
+        return value.astimezone(timezone.utc).strftime(CHANGED_AT_FORMAT)
 
     def write_snapshot(self, run_id, value):
         _run_id(run_id)
@@ -185,7 +240,7 @@ class EnterpriseStorage:
         partition, row = _job_keys(run_id, job_id)
         entity = {"PartitionKey": partition, "RowKey": row, "run_id": run_id,
                   "kind": kind, "source": payload, "snapshot_digest": snapshot_digest,
-                  "state": "pending", "claim_token": ""}
+                  "state": "pending", "claim_token": "", "changed_at": self._now()}
         try:
             self.table.create_entity(entity=entity)
         except ResourceExistsError:
@@ -437,10 +492,29 @@ class EnterpriseStorage:
             raise EnterpriseStorageError("The job changed before write intent; reconcile") from error
         return intent_id
 
-    def quarantine_uncertain_claim(self, run_id, job_id, *, reason="interrupted_claim"):
-        """Fence out a claim whose holder is unproven; it blocks retry but never releases the job."""
+    def verify_claim_current(self, claim):
+        """Re-read the job and raise unless this exact claim (token and fence) still holds it.
+
+        This narrows, but cannot close, the window between the check and an external write."""
+        partition, row = _job_keys(claim.run_id, claim.job_id)
+        entity = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(entity, claim.run_id, claim.job_id)
+        if (entity["state"] != "claimed" or entity["claim_token"] != claim.token
+                or self._fence(entity) != claim.fence):
+            raise EnterpriseStorageError("The claim is no longer valid; reconcile")
+
+    def quarantine_uncertain_claim(self, run_id, job_id, *, reason="interrupted_claim",
+                                   quiet_seconds=None):
+        """Fence out a claim whose holder is unproven; it blocks retry but never releases the job.
+
+        ``quiet_seconds`` records a quiet period: an "absent" resolution is refused until it elapses,
+        bounding a fenced-out holder's last in-flight write."""
         if reason not in ("interrupted_claim", "uncertain_write"):
             raise EnterpriseStorageError("The quarantine reason is invalid")
+        if quiet_seconds is not None and (isinstance(quiet_seconds, bool)
+                                          or not isinstance(quiet_seconds, (int, float))
+                                          or not 0 < quiet_seconds <= 7 * 24 * 60 * 60):
+            raise EnterpriseStorageError("The quiet period is invalid")
         partition, row = _job_keys(run_id, job_id)
         entity = self.table.get_entity(partition_key=partition, row_key=row)
         self._validate_entity(entity, run_id, job_id)
@@ -449,6 +523,10 @@ class EnterpriseStorage:
         updated = dict(entity)
         updated.update(state="reconciliation", claim_token="", prior_state="claimed",
                        reconciliation_reason=reason, fence=self._fence(entity) + 1)
+        if quiet_seconds is not None:
+            fenced_at = self._clock().astimezone(timezone.utc)
+            updated["quiet_until"] = (fenced_at + timedelta(seconds=quiet_seconds)).strftime(
+                CHANGED_AT_FORMAT)
         try:
             self._replace(entity, updated)
         except ResourceModifiedError as error:
@@ -476,10 +554,16 @@ class EnterpriseStorage:
         if evidence.destination == "absent":
             if evidence.processing_status is not None:
                 raise EnterpriseStorageError("Absent destination evidence cannot carry a result")
+            quiet_until = entity.get("quiet_until")
+            if quiet_until is not None and (
+                    not isinstance(quiet_until, str)
+                    or self._now() < _parse_changed_at(quiet_until).strftime(CHANGED_AT_FORMAT)):
+                raise EnterpriseStorageError("The quiet period has not elapsed; stay blocked")
             updated.update(state="pending", claim_token="", intent="", intent_id="",
                            fence=self._fence(entity) + 1, reconciled_by=evidence.verified_by)
             updated.pop("prior_state", None)
             updated.pop("reconciliation_reason", None)
+            updated.pop("quiet_until", None)
             expected = "pending"
         elif evidence.destination == "complete":
             status = evidence.processing_status
@@ -624,7 +708,8 @@ class EnterpriseStorage:
             raise EnterpriseStorageError("Source identity does not match the job; reconcile")
         return {"kind": entity["kind"], "source": source, "state": entity["state"],
                 "intent": entity.get("intent", ""), "intent_id": entity.get("intent_id", ""),
-                "fence": self._fence(entity)}
+                "fence": self._fence(entity), "reason": entity.get("reconciliation_reason"),
+                "quiet_until": entity.get("quiet_until")}
 
     def verify_settled(self, run_id, job_id):
         """Return a terminal result only when it is committed; otherwise raise (never an ack proof for others)."""
@@ -661,6 +746,214 @@ class EnterpriseStorage:
                     missing_status += 1
         return {"state_counts": counts, "terminal_without_processing_status": missing_status}
 
+    def list_jobs_page(self, run_id, *, page_size, state=None, first_shard=0, end_shard=256,
+                       continuation=None):
+        """List at most one Table service page of job summaries; read-only, never a completion proof.
+
+        Pages follow shard order then RowKey order inside shards [first_shard, end_shard), so callers
+        can split a run across workers by shard range. A page may be empty while a continuation
+        remains; a record that fails validation is reported as state "invalid_record", never terminal.
+        """
+        _run_id(run_id)
+        _page_size(page_size)
+        _shard_range(first_shard, end_shard)
+        if state is not None and state not in JOB_STATES:
+            raise EnterpriseStorageError("A valid job state filter is required")
+        shard, token, last = first_shard, None, None
+        if continuation is not None:
+            if (not isinstance(continuation, dict)
+                    or set(continuation) != {"run_id", "state", "first_shard", "end_shard", "page_size",
+                                             "shard", "table_token", "last"}
+                    or continuation["run_id"] != run_id or continuation["state"] != state
+                    or continuation["first_shard"] != first_shard or continuation["end_shard"] != end_shard
+                    or isinstance(continuation["page_size"], bool)
+                    or continuation["page_size"] != page_size):
+                raise EnterpriseStorageError("Invalid page continuation")
+            shard, token, last = continuation["shard"], _table_continuation(continuation["table_token"]), \
+                continuation["last"]
+            if isinstance(shard, bool) or not isinstance(shard, int) or not first_shard <= shard < end_shard:
+                raise EnterpriseStorageError("Invalid page continuation")
+            if last is not None:
+                _digest(last)
+                if last[:2] != f"{shard:02x}" or token is None:
+                    raise EnterpriseStorageError("Invalid page continuation")
+
+        partition = f"{run_id}-{shard:02x}"
+        query = "PartitionKey eq @partition"
+        parameters = {"partition": partition}
+        if state is not None:
+            query += " and state eq @state"
+            parameters["state"] = state
+        pages = self.table.query_entities(
+            query, parameters=parameters, results_per_page=page_size).by_page(continuation_token=token)
+        try:
+            page = next(pages)
+        except StopIteration as error:
+            raise EnterpriseStorageError("Table query returned no page; reconcile") from error
+        next_token = _table_continuation(pages.continuation_token)
+        if next_token is not None and next_token == token:
+            raise EnterpriseStorageError("Table continuation did not advance; reconcile")
+        jobs = []
+        seen_last = last or ""
+        for entity in page:
+            if len(jobs) >= page_size:
+                raise EnterpriseStorageError("Table page exceeded the requested limit; reconcile")
+            job_id = entity.get("RowKey")
+            if entity.get("PartitionKey") != partition or not isinstance(job_id, str):
+                raise EnterpriseStorageError("Unexpected job page partition; reconcile")
+            if job_id <= seen_last:
+                raise EnterpriseStorageError("Invalid job page ordering; reconcile")
+            seen_last = job_id
+            jobs.append(self._job_summary(entity, run_id, job_id))
+        if next_token is None:
+            shard += 1
+            seen_last = ""
+        next_cursor = None if shard == end_shard else {
+            "run_id": run_id, "state": state, "first_shard": first_shard, "end_shard": end_shard,
+            "page_size": page_size, "shard": shard, "table_token": next_token,
+            "last": seen_last or None}
+        return {"jobs": jobs, "pages_queried": 1, "continuation": next_cursor}
+
+    def iter_jobs(self, run_id, *, page_size=500, state=None, first_shard=0, end_shard=256):
+        """Stream job summaries one service page at a time; memory is bounded by page_size."""
+        cursor = None
+        while True:
+            result = self.list_jobs_page(run_id, page_size=page_size, state=state,
+                                         first_shard=first_shard, end_shard=end_shard,
+                                         continuation=cursor)
+            yield from result["jobs"]
+            cursor = result["continuation"]
+            if cursor is None:
+                return
+
+    def count_jobs(self, run_id, *, state=None, first_shard=0, end_shard=256, page_size=500):
+        """Tally observed states by streaming; counts are observations, not completion proof."""
+        counts = {name: 0 for name in JOB_STATES}
+        counts["invalid_record"] = 0
+        total = 0
+        for job in self.iter_jobs(run_id, page_size=page_size, state=state,
+                                  first_shard=first_shard, end_shard=end_shard):
+            counts[job["state"]] += 1
+            total += 1
+        return {"total": total, "state_counts": counts}
+
+    def _job_summary(self, entity, run_id, job_id):
+        try:
+            self._validate_entity(entity, run_id, job_id)
+            status = self._terminal_status(entity)
+        except EnterpriseStorageError:
+            return {"job_id": job_id, "state": "invalid_record", "processing_status": None,
+                    "intent": "", "reconciliation_reason": None, "fence": 0, "changed_at": None}
+        changed = entity.get("changed_at")
+        if changed is not None:
+            changed = _parse_changed_at(changed)
+        else:  # rows written before change times were recorded fall back to the service timestamp
+            stamp = entity.metadata.get("timestamp")
+            changed = stamp.astimezone(timezone.utc) if isinstance(stamp, datetime) and stamp.tzinfo else None
+        return {"job_id": job_id, "state": entity["state"], "processing_status": status,
+                "intent": entity.get("intent", ""),
+                "reconciliation_reason": entity.get("reconciliation_reason"),
+                "fence": self._fence(entity), "changed_at": changed}
+
+    def read_checkpoint(self, run_id, name):
+        """Read a checkpoint and the version a conditional write must present; None if absent."""
+        _run_id(run_id)
+        _record_name(name)
+        try:
+            entity = self.table.get_entity(partition_key=f"checkpoint-{run_id}", row_key=name)
+        except ResourceNotFoundError:
+            return None
+        return self._checkpoint_record(entity)
+
+    def write_checkpoint(self, run_id, name, value, *, progress, expected_version=None):
+        """Conditionally write a checkpoint: create-only without a version, else replace-if-unchanged.
+
+        Progress is a monotonic non-negative integer; a write that moves it backwards is rejected.
+        """
+        _run_id(run_id)
+        _record_name(name)
+        if isinstance(progress, bool) or not isinstance(progress, int) or progress < 0:
+            raise EnterpriseStorageError("A non-negative checkpoint progress is required")
+        payload = _json(value)
+        if not isinstance(value, dict) or len(payload) > MAX_RECORD_CHARS:
+            raise EnterpriseStorageError("The checkpoint must be a JSON object that fits one record")
+        entity = {"PartitionKey": f"checkpoint-{run_id}", "RowKey": name, "value": payload,
+                  "progress": progress, "changed_at": self._now()}
+        try:
+            if expected_version is None:
+                self.table.create_entity(entity=entity)
+            else:
+                try:
+                    existing = self.table.get_entity(partition_key=entity["PartitionKey"], row_key=name)
+                except ResourceNotFoundError:
+                    raise EnterpriseStorageError("The checkpoint disappeared; reconcile") from None
+                if existing.metadata["etag"] != expected_version:
+                    raise ResourceModifiedError("stale checkpoint version")
+                if progress < existing.get("progress", 0):
+                    raise EnterpriseStorageError("The checkpoint would move backwards; reconcile")
+                self.table.update_entity(entity=entity, mode=UpdateMode.REPLACE, etag=expected_version,
+                                         match_condition=MatchConditions.IfNotModified)
+        except (ResourceExistsError, ResourceModifiedError):
+            raise EnterpriseStorageError("The checkpoint changed concurrently; reconcile") from None
+        written = self.read_checkpoint(run_id, name)
+        if written is None or written.value != json.loads(payload):
+            raise EnterpriseStorageError("The checkpoint could not be verified; reconcile")
+        return written
+
+    @staticmethod
+    def _checkpoint_record(entity):
+        try:
+            value = json.loads(entity["value"])
+            version = entity.metadata["etag"]
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise EnterpriseStorageError("The checkpoint record is invalid; reconcile") from None
+        if not isinstance(value, dict) or not isinstance(version, str) or not version:
+            raise EnterpriseStorageError("The checkpoint record is invalid; reconcile")
+        return StoredRecord(value, version)
+
+    def record_ledger_entry(self, run_id, key, item_ids, page=0):
+        """Create-only ledger row; an identical replay is a no-op, a differing one fails closed."""
+        _run_id(run_id)
+        _record_name(key)
+        if isinstance(page, bool) or not isinstance(page, int) or page < 0:
+            raise EnterpriseStorageError("A non-negative ledger page is required")
+        ids = list(item_ids)
+        for item_id in ids:
+            _digest(item_id)
+        payload = json.dumps(ids)
+        if len(payload) > MAX_RECORD_CHARS:
+            raise EnterpriseStorageError("The manifest is too large for one ledger row")
+        partition = f"ledger-{run_id}"
+        row = {"PartitionKey": partition, "RowKey": key, "item_ids": payload, "page": page,
+               "changed_at": self._now()}
+        try:
+            self.table.create_entity(entity=row)
+        except ResourceExistsError:
+            existing = self.table.get_entity(partition_key=partition, row_key=key)
+            if existing.get("item_ids") != payload or existing.get("page") != page:
+                raise EnterpriseStorageError("A recorded manifest differs from its replay; reconcile") \
+                    from None
+
+    def iter_ledger_entries(self, run_id, *, page_size=100):
+        """Stream ledger rows lazily; memory is bounded by one service page."""
+        _run_id(run_id)
+        _page_size(page_size)
+        partition = f"ledger-{run_id}"
+        for row in self.table.query_entities(
+                "PartitionKey eq @partition", parameters={"partition": partition},
+                results_per_page=page_size):
+            try:
+                ids = tuple(json.loads(row["item_ids"]))
+                page = row["page"]
+                key = row["RowKey"]
+            except (KeyError, TypeError, ValueError):
+                raise EnterpriseStorageError("A ledger record is invalid; reconcile") from None
+            if (row.get("PartitionKey") != partition or isinstance(page, bool)
+                    or not isinstance(page, int) or not isinstance(key, str)
+                    or any(not isinstance(item, str) for item in ids)):
+                raise EnterpriseStorageError("A ledger record is invalid; reconcile")
+            yield LedgerEntry(key, ids, page)
+
     @staticmethod
     def _terminal_status(entity):
         state = entity["state"]
@@ -693,11 +986,14 @@ class EnterpriseStorage:
                 or (entity.get("intent", "") != "") != (entity.get("intent_id", "") != "")
                 or (entity["state"] == "pending" and entity.get("intent", "") != "")):
             raise EnterpriseStorageError("The job write intent is invalid; reconcile")
+        if "changed_at" in entity:
+            _parse_changed_at(entity["changed_at"])
         metadata = getattr(entity, "metadata", None)
         if not isinstance(metadata, dict) or not isinstance(metadata.get("etag"), str) or not metadata["etag"]:
             raise EnterpriseStorageError("The job record has no version; reconcile")
 
     def _replace(self, existing, updated):
+        updated["changed_at"] = self._now()
         self.table.update_entity(entity=updated, mode=UpdateMode.REPLACE,
                                  etag=existing.metadata["etag"],
                                  match_condition=MatchConditions.IfNotModified)

@@ -22,8 +22,7 @@ class CloudRunLock:
         self._enterprise_ready = False
         self._batch_resume_allowed = False
         self._batch_write_uncertain = False
-
-    @classmethod
+        self._enterprise_recovery_allowed = False
     def from_connection_string(cls, connection_string):
         if not isinstance(connection_string, str) or not connection_string.strip():
             raise ResetError("Azure storage connection is not configured")
@@ -54,8 +53,10 @@ class CloudRunLock:
         except AzureError as error:
             raise ResetError("Cloud processing lock is unavailable; reconcile before retrying") from error
         metadata = self._coordination_metadata()
-        if "enterprise_run_id" in metadata:
+        if "enterprise_run_id" in metadata and not self._enterprise_recovery_allowed:
             raise ResetError("An Enterprise run requires reconciliation; no processing started")
+        if "enterprise_run_id" in metadata and any(key.startswith("batch_") for key in metadata):
+            raise ResetError("Enterprise and batch coordination conflict; reconcile")
         if any(key.startswith("batch_") for key in metadata) and not self._batch_resume_allowed:
             try:
                 self.lease.release()
@@ -82,7 +83,42 @@ class CloudRunLock:
         finally:
             self._active = False
             self._enterprise_ready = False
+            self._enterprise_recovery_allowed = False
             self._batch_resume_allowed = False
+
+    def allow_enterprise_recovery(self):
+        if self.lease is not None:
+            raise ResetError("Enterprise recovery must be authorized before acquiring the cloud lock")
+        self._enterprise_recovery_allowed = True
+
+    def release_enterprise(self, storage, *, run_id, expected_job_count):
+        """The only way to clear the Enterprise marker: verified reconciliation and job count first."""
+        if not self._active:
+            raise ResetError("The cloud processing lock is required for Enterprise coordination")
+        if not isinstance(run_id, str) or re.fullmatch(r"[0-9a-f]{32}", run_id) is None:
+            raise ResetError("A valid Enterprise run ID is required")
+        if not self._enterprise_recovery_allowed and not self._enterprise_ready:
+            raise ResetError("Enterprise recovery was not authorized; marker retained")
+        if self.enterprise_run() != run_id:
+            raise ResetError("The Enterprise marker belongs to another run; marker retained")
+        self._enterprise_ready = True  # marker matched under the exclusive lease
+        from enterprise_worker import release_enterprise_marker
+        return release_enterprise_marker(storage, run_id=run_id, expected_job_count=expected_job_count,
+                                         coordination=self, clear_marker=self._clear_enterprise_marker)
+
+    def _clear_enterprise_marker(self, run_id):
+        metadata = self._coordination_metadata()
+        if metadata.get("enterprise_run_id") != run_id or any(key.startswith("batch_") for key in metadata):
+            raise ResetError("Enterprise coordination changed; marker retained")
+        del metadata["enterprise_run_id"]
+        try:
+            self.blob.set_blob_metadata(metadata, lease=self.lease)
+        except AzureError as error:
+            raise ResetError("Enterprise marker could not be cleared; reconcile before retrying") from error
+        if "enterprise_run_id" in self._coordination_metadata():
+            raise ResetError("Enterprise marker clearing could not be verified; reconcile")
+        self._enterprise_attempted = False
+        self._enterprise_ready = False
 
     def allow_batch_resume(self):
         if self.lease is not None:

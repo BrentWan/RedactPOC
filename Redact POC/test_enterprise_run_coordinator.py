@@ -1,7 +1,11 @@
 import io
+import time
+import tracemalloc
 import unittest
 import urllib.error
 from unittest.mock import Mock
+
+from datetime import datetime, timezone
 
 from azure.core.exceptions import ResourceNotFoundError
 
@@ -11,7 +15,7 @@ from enterprise_audit_delta_reader import AuditDeltaReader
 from enterprise_discovery import DiscoveryError, DiscoveryPlanner, InMemoryCheckpointStore, InMemoryManifestQueue
 from enterprise_identity import enterprise_job_id
 from enterprise_lifecycle_adapters import (
-    AuditIndexSync, StateAgeTracker, TableCheckpointStore, entry_job_id, outcome_state,
+    AuditIndexSync, TableCheckpointStore, entry_job_id, outcome_state,
 )
 from enterprise_run_coordinator import RunCoordinator
 from enterprise_storage import EnterpriseStorage, ReconciliationEvidence, decode_work_message
@@ -48,14 +52,18 @@ def job_of(entry):
     return entry_job_id(entry)
 
 
+def clocked(now):
+    return lambda: datetime.fromtimestamp(now[0], tz=timezone.utc)
+
+
 class LifecycleBase(unittest.TestCase):
     pages = PAGES
 
     def setUp(self):
-        self.table, self.queue = FakeTable(), FakeQueue()
-        self.storage = EnterpriseStorage(self.table, self.queue, FakeContainer())
-        self.digest = self.storage.write_snapshot(RUN, SNAPSHOT)
         self.now = [1000]
+        self.table, self.queue = FakeTable(), FakeQueue()
+        self.storage = EnterpriseStorage(self.table, self.queue, FakeContainer(), clock=clocked(self.now))
+        self.digest = self.storage.write_snapshot(RUN, SNAPSHOT)
         self.coordinator = self.make_coordinator()
 
     def make_coordinator(self, **kwargs):
@@ -244,6 +252,114 @@ class FailureTests(LifecycleBase):
         self.assertEqual(result["report"]["state_counts"], {"uncertain": 2})
 
 
+class StorageTimestampTests(LifecycleBase):
+    pages = [[document(1), document(2)]]
+
+    def setUp(self):
+        super().setUp()
+        self.coordinator.discover()
+        self.first = job_of(document(1))
+
+    def test_age_comes_from_storage_change_time_not_monitor_observation(self):
+        self.now[0] += 601
+        restarted = self.make_coordinator()  # a fresh monitor has observed nothing yet
+        self.assertEqual(sorted(restarted.status()["stuck"]),
+                         sorted([job_of(document(1)), job_of(document(2))]))
+
+    def test_every_state_change_refreshes_the_change_time(self):
+        self.now[0] += 100
+        claim = self.storage.claim(RUN, self.first)
+        self.assertEqual(self.row(document(1))["changed_at"], "1970-01-01T00:18:20.000000Z")
+        self.now[0] += 50
+        self.storage.begin_write_intent(claim)
+        self.assertEqual(self.row(document(1))["changed_at"], "1970-01-01T00:19:10.000000Z")
+
+    def test_reconciliation_stays_blocked_whatever_its_age(self):
+        self.now[0] += 100
+        self.storage.claim(RUN, self.first)
+        self.storage.quarantine_uncertain_claim(RUN, self.first)
+        for elapsed in (0, 10 ** 7):
+            self.now[0] += elapsed
+            status = self.coordinator.status()
+            self.assertEqual(status["blocked"], [self.first])
+            self.assertIn(self.first, status["stuck"])
+            self.assertFalse(self.coordinator.verify()["verified_complete"])
+
+    def test_row_without_any_change_time_is_reported_stuck_not_fresh(self):
+        del self.row(document(1))["changed_at"]
+        status = self.coordinator.status()
+        self.assertEqual(status["stuck"], [self.first])
+
+    def test_terminal_row_with_in_flight_intent_is_not_complete(self):
+        claim = self.storage.claim(RUN, self.first)
+        self.storage.begin_write_intent(claim)
+        self.storage.finish(claim, "completed", processing_status="success")
+        self.row(document(1))["intent"] = "in_flight"
+        self.assertEqual(outcome_state(self.storage.list_jobs_page(
+            RUN, page_size=10, first_shard=int(self.first[:2], 16),
+            end_shard=int(self.first[:2], 16) + 1)["jobs"][0]), "held_unverified")
+
+
+class ScaleTests(unittest.TestCase):
+    JOBS = 50000
+
+    def build(self):
+        now = [5000]
+        table = FakeTable()
+        storage = EnterpriseStorage(table, FakeQueue(), FakeContainer(), clock=clocked(now))
+        digest = storage.write_snapshot(RUN, SNAPSHOT)
+        ids = [enterprise_job_id("document", str(number)) for number in range(1, self.JOBS + 1)]
+        stamp = "1970-01-01T01:23:20.000000Z"
+        for job_id in ids:
+            table.rows[(f"{RUN}-{job_id[:2]}", job_id)] = ({
+                "PartitionKey": f"{RUN}-{job_id[:2]}", "RowKey": job_id, "run_id": RUN, "kind": "document",
+                "source": "{}", "snapshot_digest": digest, "state": "completed", "claim_token": "",
+                "processing_status": "success", "intent": "committed", "intent_id": "i", "changed_at": stamp},
+                1)
+        for start in range(0, self.JOBS, 100):
+            storage.record_ledger_entry(RUN, f"manifest-{start:06d}", ids[start:start + 100], start // 100)
+        storage.write_checkpoint(RUN, "discovery", {
+            "run_id": RUN, "next_token": None, "pages": 500, "discovered": self.JOBS, "manifests": 500,
+            "complete": True, "cross_page_duplicates": 0, "duplicate_sample": []}, progress=500)
+        return now, table, storage, ids
+
+    def test_streaming_verification_of_50k_jobs_is_bounded_in_memory_and_time(self):
+        now, table, storage, ids = self.build()
+        coordinator = RunCoordinator(storage, table, RUN, "0" * 64, PagedEntries([]), clock=lambda: 5000,
+                                     stuck_after_seconds=600)
+        reads = []
+        point_read = table.get_entity
+        table.get_entity = lambda **kwargs: reads.append(kwargs) or point_read(**kwargs)
+        tracemalloc.start()
+        started = time.monotonic()
+        try:
+            result = coordinator.verify()
+            status = coordinator.status()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        elapsed = time.monotonic() - started
+        self.assertTrue(result["verified_complete"], result["problems"])
+        self.assertEqual(result["report"]["discovered"], self.JOBS)
+        self.assertEqual(result["inventory"]["state_counts"]["completed"], self.JOBS)
+        self.assertEqual(result["reconciled"], {"verified_jobs": self.JOBS})
+        self.assertEqual(status["terminal"], self.JOBS)
+        self.assertLessEqual(len(reads), 1)  # the checkpoint; never one read per job
+        self.assertLess(peak, 15 * 1024 * 1024, f"peak {peak} bytes")
+        self.assertLess(elapsed, 120, f"{elapsed:.1f}s")
+
+    def test_lists_are_capped_but_counts_stay_exact_when_many_jobs_are_missing(self):
+        now, table, storage, ids = self.build()
+        for job_id in ids[:3000]:
+            del table.rows[(f"{RUN}-{job_id[:2]}", job_id)]
+        coordinator = RunCoordinator(storage, table, RUN, "0" * 64, PagedEntries([]), clock=lambda: 5000,
+                                     stuck_after_seconds=600, max_listed=50)
+        report = coordinator.verify()["report"]
+        self.assertEqual((len(report["missing"]), report["counts"]["missing"]), (50, 3000))
+        self.assertTrue(report["truncated"])
+        self.assertFalse(report["verified_complete"])
+
+
 class AdapterTests(unittest.TestCase):
     def test_outcome_state_mapping(self):
         cases = {
@@ -255,25 +371,22 @@ class AdapterTests(unittest.TestCase):
         for (state, status), expected in cases.items():
             self.assertEqual(outcome_state({"state": state, "processing_status": status}), expected)
 
-    def test_tracker_ages_from_first_observation_of_a_state(self):
-        tracker = StateAgeTracker()
-        self.assertEqual(tracker.observe("a", "claimed", 10), 10)
-        self.assertEqual(tracker.observe("a", "claimed", 99), 10)
-        self.assertEqual(tracker.observe("a", "pending", 120), 120)
-
     def test_checkpoint_store_rejects_regression_and_concurrent_writer(self):
-        table = FakeTable()
-        store = TableCheckpointStore(table, RUN)
+        storage = EnterpriseStorage(FakeTable(), FakeQueue(), FakeContainer())
+        store = TableCheckpointStore(storage, RUN)
+        self.assertIsNone(store.load())
         store.save({"run_id": RUN, "pages": 2})
         with self.assertRaisesRegex(DiscoveryError, "backwards"):
             store.save({"run_id": RUN, "pages": 1})
-        stale = TableCheckpointStore(table, RUN)
-        stale._get = lambda: table.get_entity(partition_key="checkpoint-" + RUN, row_key="discovery")
-        entity = stale._get()
+        stale = TableCheckpointStore(storage, RUN)
+        self.assertEqual(stale.load()["pages"], 2)
         store.save({"run_id": RUN, "pages": 3})
-        stale._get = lambda: entity
         with self.assertRaisesRegex(DiscoveryError, "concurrently"):
             stale.save({"run_id": RUN, "pages": 4})
+        racing = TableCheckpointStore(storage, RUN)
+        racing._loaded = True  # believes no checkpoint exists
+        with self.assertRaisesRegex(DiscoveryError, "concurrently"):
+            racing.save({"run_id": RUN, "pages": 5})
 
     def test_dispatch_never_republishes_claimed_jobs(self):
         table, queue = FakeTable(), FakeQueue()

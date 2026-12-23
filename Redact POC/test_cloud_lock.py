@@ -443,6 +443,77 @@ class CloudRunLockTests(unittest.TestCase):
                 self.lock.set_destination_registry("site", [first, second])
             self.assertEqual(self.lock.destination_registry("site"), [first])
 
+    def _marker_fixture(self, run_id="a" * 32):
+        properties = SimpleNamespace(metadata={"other": "keep", "enterprise_run_id": run_id})
+        self.blob.get_blob_properties.return_value = properties
+        self.blob.set_blob_metadata.side_effect = lambda value, lease: setattr(properties, "metadata", value)
+        return properties
+
+    def test_marker_release_requires_authorized_recovery_and_matching_run(self):
+        properties = self._marker_fixture()
+        storage = Mock()
+        with self.assertRaisesRegex(ResetError, "lock"):
+            self.lock.release_enterprise(storage, run_id="a" * 32, expected_job_count=1)
+        with self.assertRaisesRegex(ResetError, "requires reconciliation"):
+            with self.lock:
+                pass
+        other = CloudRunLock(Mock(), self.blob)
+        other.allow_enterprise_recovery()
+        with self.assertRaisesRegex(ResetError, "Enterprise.*lock retained"):
+            with other:
+                with self.assertRaisesRegex(ResetError, "another run"):
+                    other.release_enterprise(storage, run_id="b" * 32, expected_job_count=1)
+        storage.verify_run_reconciled.assert_not_called()
+        self.assertEqual(properties.metadata["enterprise_run_id"], "a" * 32)
+        unauthorized = CloudRunLock(Mock(), Mock())
+        with self.assertRaisesRegex(ResetError, "lock"):
+            unauthorized.allow_enterprise_recovery()
+            unauthorized.release_enterprise(storage, run_id="a" * 32, expected_job_count=1)
+
+    def test_marker_clears_only_after_verified_reconciliation(self):
+        properties = self._marker_fixture()
+        storage = Mock()
+        storage.verify_run_reconciled.side_effect = [RuntimeError("job blocked")]
+        self.lock.allow_enterprise_recovery()
+        with self.assertRaisesRegex(ResetError, "Enterprise.*lock retained"):
+            with self.lock:
+                with self.assertRaisesRegex(RuntimeError, "job blocked"):
+                    self.lock.release_enterprise(storage, run_id="a" * 32, expected_job_count=2)
+        self.assertEqual(properties.metadata["enterprise_run_id"], "a" * 32)
+        self.blob.set_blob_metadata.assert_not_called()
+        self.lease.release.assert_not_called()
+
+        storage.verify_run_reconciled.side_effect = None
+        storage.verify_run_reconciled.return_value = {"verified_jobs": 2}
+        lock = CloudRunLock(Mock(), self.blob)
+        lock.allow_enterprise_recovery()
+        with lock:
+            result = lock.release_enterprise(storage, run_id="a" * 32, expected_job_count=2)
+        self.assertEqual(result, {"status": "marker_cleared", "verified_jobs": 2})
+        self.assertEqual(properties.metadata, {"other": "keep"})
+        storage.verify_run_reconciled.assert_called_with("a" * 32, expected_job_count=2)
+        self.lease.release.assert_called_once()
+
+    def test_marker_clear_failure_or_unverified_clear_retains_lease(self):
+        storage = Mock()
+        storage.verify_run_reconciled.return_value = {"verified_jobs": 1}
+        properties = self._marker_fixture()
+        self.blob.set_blob_metadata.side_effect = AzureError("lost")
+        self.lock.allow_enterprise_recovery()
+        with self.assertRaisesRegex(ResetError, "Enterprise.*lock retained"):
+            with self.lock:
+                with self.assertRaisesRegex(ResetError, "could not be cleared"):
+                    self.lock.release_enterprise(storage, run_id="a" * 32, expected_job_count=1)
+        self.lease.release.assert_not_called()
+        self.assertIn("enterprise_run_id", properties.metadata)
+
+    def test_non_enterprise_modes_are_unchanged_by_recovery_authorization(self):
+        self.lock.allow_enterprise_recovery()
+        with self.lock:
+            pass
+        self.lease.release.assert_called_once()
+        self.assertFalse(self.lock._enterprise_recovery_allowed)
+
 
 if __name__ == "__main__":
     unittest.main()

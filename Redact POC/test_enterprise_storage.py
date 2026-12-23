@@ -1,6 +1,7 @@
 import json
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
@@ -56,6 +57,8 @@ class FakeTable:
             raise AssertionError("A conditional replacement is required")
         key = (entity["PartitionKey"], entity["RowKey"])
         with self.lock:
+            if key not in self.rows:
+                raise ResourceNotFoundError("missing")
             _, version = self.rows[key]
             if etag != str(version):
                 raise ResourceModifiedError("conflict")
@@ -72,10 +75,51 @@ class FakeTable:
                         and ("state" not in parameters or row["state"] == parameters["state"])
                         and ("after" not in parameters or row["RowKey"] > parameters["after"])]
         matching.sort(key=lambda item: item[0]["RowKey"])
+        entities = []
         for row, version in matching:
             entity = TableEntity(row)
             entity._metadata = {"etag": str(version), "timestamp": None}
-            yield entity
+            entities.append(entity)
+        return FakePagedQuery(parameters["partition"], entities, results_per_page)
+
+
+class FakePagedQuery:
+    """Mirrors the SDK pager: iterable, and by_page() with a PartitionKey/RowKey continuation token."""
+
+    def __init__(self, partition, entities, page_size):
+        self.partition = partition
+        self.entities = entities
+        self.page_size = page_size
+        self.continuation_token = None
+
+    def __iter__(self):
+        return iter(self.entities)
+
+    def by_page(self, continuation_token=None):
+        return FakePages(self.partition, self.entities, self.page_size, continuation_token)
+
+
+class FakePages:
+    def __init__(self, partition, entities, page_size, token):
+        after = token["RowKey"] if token else None
+        self.remaining = [e for e in entities if after is None or e["RowKey"] > after]
+        self.partition = partition
+        self.page_size = page_size
+        self.continuation_token = None
+        self.started = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.started and self.continuation_token is None:
+            raise StopIteration
+        self.started = True  # the service returns one (possibly empty) page per request
+        size = self.page_size or len(self.remaining) or 1
+        page, self.remaining = self.remaining[:size], self.remaining[size:]
+        self.continuation_token = (
+            {"PartitionKey": self.partition, "RowKey": page[-1]["RowKey"]} if self.remaining else None)
+        return page
 
 
 class FakeBlob:
@@ -326,6 +370,125 @@ class EnterpriseStorageTests(unittest.TestCase):
         with self.assertRaisesRegex(EnterpriseStorageError, "no longer valid"):
             self.store.finish(claim, "completed")
         self.assertIsNone(self.store.claim(RUN, job_id))
+
+    def test_every_state_change_records_a_utc_change_time_from_the_injected_clock(self):
+        now = [datetime(2026, 12, 23, 9, 0, 0, tzinfo=timezone.utc)]
+        store = EnterpriseStorage(self.table, self.queue, self.container, clock=lambda: now[0])
+        job_id = store.create_job(RUN, "document", "42", SOURCE, self.snapshot_digest)
+        row = self.table.rows[(f"{RUN}-{job_id[:2]}", job_id)][0]
+        self.assertEqual(row["changed_at"], "2026-12-23T09:00:00.000000Z")
+        for step in ("claim", "intent", "finish"):
+            now[0] += timedelta(minutes=5)
+            if step == "claim":
+                claim = store.claim(RUN, job_id)
+            elif step == "intent":
+                store.begin_write_intent(claim)
+            else:
+                store.finish(claim, "completed", processing_status="success")
+            self.assertEqual(self.table.rows[(f"{RUN}-{job_id[:2]}", job_id)][0]["changed_at"],
+                             now[0].strftime("%Y-%m-%dT%H:%M:%S.%fZ"))
+        listed = store.list_jobs_page(RUN, page_size=5, first_shard=int(job_id[:2], 16),
+                                      end_shard=int(job_id[:2], 16) + 1)["jobs"][0]
+        self.assertEqual(listed["changed_at"], now[0])
+        with self.assertRaisesRegex(EnterpriseStorageError, "timezone-aware"):
+            EnterpriseStorage(self.table, self.queue, self.container, clock=datetime.now).create_job(
+                RUN, "email", "message", EMAIL, self.snapshot_digest)
+
+    def test_rows_without_a_change_time_list_with_an_unknown_time(self):
+        job_id = self.add_document()
+        del self.table.rows[(f"{RUN}-{job_id[:2]}", job_id)][0]["changed_at"]
+        job = next(self.store.iter_jobs(RUN, first_shard=int(job_id[:2], 16),
+                                        end_shard=int(job_id[:2], 16) + 1))
+        self.assertIsNone(job["changed_at"])
+
+    def seed_jobs(self, count):
+        ids = []
+        for number in range(1, count + 1):
+            ids.append(self.store.create_job(RUN, "document", str(number),
+                                             {**SOURCE, "list_item_id": number}, self.snapshot_digest))
+        return ids
+
+    def test_job_listing_pages_are_bounded_ordered_and_resumable(self):
+        ids = self.seed_jobs(40)
+        claim = self.store.claim(RUN, ids[3])
+        seen, cursor, pages = [], None, 0
+        while True:
+            result = self.store.list_jobs_page(RUN, page_size=7, continuation=cursor)
+            self.assertLessEqual(len(result["jobs"]), 7)
+            seen.extend(result["jobs"])
+            pages += 1
+            cursor = result["continuation"]
+            if cursor is None:
+                break
+        self.assertEqual(sorted(job["job_id"] for job in seen), sorted(ids))
+        order = [(job["job_id"][:2], job["job_id"]) for job in seen]
+        self.assertEqual(order, sorted(order))
+        self.assertGreaterEqual(pages, 256)
+        self.assertEqual(next(j for j in seen if j["job_id"] == ids[3])["state"], "claimed")
+        counts = self.store.count_jobs(RUN)
+        self.assertEqual((counts["total"], counts["state_counts"]["pending"],
+                          counts["state_counts"]["claimed"]), (40, 39, 1))
+        self.assertEqual([j["job_id"] for j in self.store.iter_jobs(RUN, state="claimed")], [ids[3]])
+        self.assertIsNotNone(claim)
+
+    def test_job_listing_is_partition_aware_and_validates_its_inputs(self):
+        ids = self.seed_jobs(30)
+        low = [job_id for job_id in ids if int(job_id[:2], 16) < 128]
+        listed = [j["job_id"] for j in self.store.iter_jobs(RUN, page_size=3, first_shard=0, end_shard=128)]
+        self.assertEqual(sorted(listed), sorted(low))
+        cursor = self.store.list_jobs_page(RUN, page_size=3, first_shard=0, end_shard=128)["continuation"]
+        for kwargs in ({"page_size": 3, "first_shard": 0, "end_shard": 129},
+                       {"page_size": 4, "first_shard": 0, "end_shard": 128},
+                       {"page_size": 3, "first_shard": 0, "end_shard": 128, "state": "pending"}):
+            with self.subTest(kwargs=kwargs), self.assertRaisesRegex(EnterpriseStorageError, "continuation"):
+                self.store.list_jobs_page(RUN, continuation=cursor, **kwargs)
+        for kwargs in ({"page_size": 0}, {"page_size": 1001}, {"page_size": True},
+                       {"page_size": 5, "first_shard": 5, "end_shard": 5},
+                       {"page_size": 5, "end_shard": 257}, {"page_size": 5, "state": "bogus"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(EnterpriseStorageError):
+                self.store.list_jobs_page(RUN, **kwargs)
+
+    def test_job_listing_marks_invalid_records_without_trusting_them(self):
+        job_id = self.add_document()
+        self.table.rows[(f"{RUN}-{job_id[:2]}", job_id)][0]["state"] = "bogus"
+        job = next(self.store.iter_jobs(RUN, first_shard=int(job_id[:2], 16),
+                                        end_shard=int(job_id[:2], 16) + 1))
+        self.assertEqual((job["job_id"], job["state"]), (job_id, "invalid_record"))
+        self.assertEqual(self.store.count_jobs(RUN)["state_counts"]["invalid_record"], 1)
+
+    def test_checkpoint_writes_are_conditional_and_monotonic(self):
+        self.assertIsNone(self.store.read_checkpoint(RUN, "discovery"))
+        first = self.store.write_checkpoint(RUN, "discovery", {"pages": 1}, progress=1)
+        self.assertEqual(first.value, {"pages": 1})
+        with self.assertRaisesRegex(EnterpriseStorageError, "concurrently"):
+            self.store.write_checkpoint(RUN, "discovery", {"pages": 2}, progress=2)
+        second = self.store.write_checkpoint(RUN, "discovery", {"pages": 2}, progress=2,
+                                             expected_version=first.version)
+        with self.assertRaisesRegex(EnterpriseStorageError, "concurrently"):
+            self.store.write_checkpoint(RUN, "discovery", {"pages": 3}, progress=3,
+                                        expected_version=first.version)
+        with self.assertRaisesRegex(EnterpriseStorageError, "backwards"):
+            self.store.write_checkpoint(RUN, "discovery", {"pages": 1}, progress=1,
+                                        expected_version=second.version)
+        self.assertEqual(self.store.read_checkpoint(RUN, "discovery").value, {"pages": 2})
+        for bad in ({"name": "a/b"}, {"progress": -1}, {"value": []}, {"value": {"x": "y" * 40000}}):
+            args = {"name": "discovery", "value": {}, "progress": 0, **bad}
+            with self.subTest(bad=bad), self.assertRaises(EnterpriseStorageError):
+                self.store.write_checkpoint(RUN, args["name"], args["value"], progress=args["progress"])
+
+    def test_ledger_rows_are_create_only_streamed_and_replay_checked(self):
+        ids = self.seed_jobs(5)
+        self.store.record_ledger_entry(RUN, "manifest-a", ids[:3], 0)
+        self.store.record_ledger_entry(RUN, "manifest-a", ids[:3], 0)
+        self.store.record_ledger_entry(RUN, "manifest-b", ids[3:], 1)
+        with self.assertRaisesRegex(EnterpriseStorageError, "differs"):
+            self.store.record_ledger_entry(RUN, "manifest-a", ids[:2], 0)
+        entries = list(self.store.iter_ledger_entries(RUN, page_size=1))
+        self.assertEqual([(e.key, e.item_ids, e.page) for e in entries],
+                         [("manifest-a", tuple(ids[:3]), 0), ("manifest-b", tuple(ids[3:]), 1)])
+        for bad in (["not-a-digest"], [ids[0]] * 600):
+            with self.subTest(bad=len(bad)), self.assertRaises(EnterpriseStorageError):
+                self.store.record_ledger_entry(RUN, "manifest-c", bad, 0)
 
     def test_queue_message_contains_only_run_and_job_identifiers(self):
         job_id = self.add_document()
