@@ -18,6 +18,15 @@ class MonitoringTests(unittest.TestCase):
         self.assertEqual(s["remaining"], 8)
         self.assertAlmostEqual(s["eta_hours"], 4.0)
 
+    def test_reconciliation_is_stuck_immediately_and_hides_eta(self):
+        items = [
+            {"item_id": "a", "state": "succeeded", "updated_at": NOW},
+            {"item_id": "b", "state": "reconciliation", "updated_at": NOW},
+        ]
+        s = status_summary(items, NOW, 1800)
+        self.assertEqual((s["stuck"], s["blocked"], s["remaining"]), (["b"], ["b"], 1))
+        self.assertIsNone(s["eta_hours"])
+
     def test_eta_unknown_without_throughput(self):
         s = status_summary([{"item_id": "a", "state": "queued", "updated_at": NOW}], NOW, 10)
         self.assertIsNone(s["eta_hours"])

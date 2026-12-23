@@ -23,6 +23,13 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(r.conflicting, ["b"])
         self.assertFalse(r.verified_complete)
 
+    def test_reconciliation_is_blocked_even_beside_a_terminal_outcome(self):
+        r = verify_completion(["a"], [("a", "succeeded"), ("a", "reconciliation")])
+        self.assertEqual(r.blocked, ["a"])
+        self.assertFalse(r.verified_complete)
+        r = verify_completion(["a"], [("a", "reconciliation")])
+        self.assertEqual((r.blocked, r.stuck, r.terminal), (["a"], ["a"], 0))
+
     def test_unexpected_blocks_and_empty_is_not_complete(self):
         r = verify_completion(["a"], [("a", "skipped"), ("z", "succeeded")])
         self.assertEqual(r.unexpected, ["z"])

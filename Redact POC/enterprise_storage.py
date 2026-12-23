@@ -31,8 +31,9 @@ class EnterpriseClaim:
 
 
 RECONCILIATION_REASONS = ("metadata_conflict", "processor_failure", "snapshot_failure",
-                          "intent_failure", "interrupted_claim", "uncertain_write")
-QUARANTINE_REASONS = ("processor_failure", "snapshot_failure", "intent_failure")
+                          "intent_failure", "interrupted_claim", "uncertain_write",
+                          "finish_failure")
+QUARANTINE_REASONS = ("processor_failure", "snapshot_failure", "intent_failure", "finish_failure")
 RESOLVABLE_STATUSES = {
     "success", "stopped", "existing", "uncertain", "to_be_checked",
     "awaiting_cost_reconciliation", "awaiting_email_review",
@@ -603,11 +604,27 @@ class EnterpriseStorage:
             if (prior not in (None, "pending", "claimed", "completed", "held")
                     or reason not in (None, *RECONCILIATION_REASONS)
                     or (reason in ("processor_failure", "snapshot_failure", "intent_failure",
-                                   "interrupted_claim", "uncertain_write")
+                                   "interrupted_claim", "uncertain_write", "finish_failure")
                         and prior not in (None, "claimed"))):
                 raise EnterpriseStorageError("The reconciliation details are invalid; reconcile")
             result["reconciliation"] = {"prior_state": prior, "reason": reason}
         return result
+
+    def read_job_descriptor(self, run_id, job_id):
+        """Read what a destination verifier needs to look for; read-only and not a recovery authorization."""
+        partition, row = _job_keys(run_id, job_id)
+        entity = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(entity, run_id, job_id)
+        try:
+            source = json.loads(entity["source"])
+        except (ValueError, TypeError) as error:
+            raise EnterpriseStorageError("Source metadata is invalid; reconcile") from error
+        source_id, source = _source(entity["kind"], source)
+        if enterprise_job_id(entity["kind"], source_id) != job_id:
+            raise EnterpriseStorageError("Source identity does not match the job; reconcile")
+        return {"kind": entity["kind"], "source": source, "state": entity["state"],
+                "intent": entity.get("intent", ""), "intent_id": entity.get("intent_id", ""),
+                "fence": self._fence(entity)}
 
     def verify_settled(self, run_id, job_id):
         """Return a terminal result only when it is committed; otherwise raise (never an ack proof for others)."""

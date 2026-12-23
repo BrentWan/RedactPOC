@@ -60,6 +60,17 @@ class DiscoveryTests(unittest.TestCase):
         planner.run()
         self.assertEqual(led.discovered_item_ids(), ["a", "b"])
 
+    def test_cross_page_duplicates_are_dropped_once_and_reported(self):
+        planner, _, q, led, cps = make([["a", "b"], ["b", "c"], ["a"]])
+        cp = planner.run()
+        self.assertEqual(sorted(led.discovered_item_ids()), ["a", "b", "c"])
+        self.assertEqual((cp["cross_page_duplicates"], cp["duplicate_sample"]), (2, ["b", "a"]))
+        self.assertEqual(cp["discovered"], 3)
+        cps.value = None  # lost checkpoint: replaying the same pages is not new duplication
+        planner2, _, _, _, _ = make([["a", "b"], ["b", "c"], ["a"]], checkpoints=cps, queue=q, ledger=led)
+        cp = planner2.run()
+        self.assertEqual((cp["discovered"], cp["cross_page_duplicates"]), (3, 2))
+
     def test_wrong_run_checkpoint_rejected(self):
         planner, _, _, _, cps = make(PAGES)
         planner.run(max_pages=1)

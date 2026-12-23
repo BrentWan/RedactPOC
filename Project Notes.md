@@ -86,6 +86,38 @@ full; the worker-identity tests passed in the worker's own run.
 - Python 3.12 is not installed; tests ran on 3.15 with temporary Azure
   packages in the session folder.
 
+### Enterprise progress - 23 Dec 2026, round 2 (local only)
+
+Suites: Redact POC 1,071 OK (27 skipped, mostly Azurite-gated), Coordinator
+45 OK, enterprise_deploy 8 OK, Function 23 OK. Python 3.15, temporary
+packages in the session folder. Nothing deployed or connected to Azure.
+
+- **Coordinator:** added `signing_keys.py` (pinned https key endpoint, TTL
+  cache, rate-limited refresh), `admission_settings.py`, `replay_guard.py`,
+  `admission_identity.py`; identity reaches `EnterpriseAdmission` only via
+  `authorize_validated_claims` / `admit_authorized`. Route still disabled.
+  Open: modules not packaged/wired, no real HTTP fetcher, per-instance replay
+  cache, no live Entra validation or independent security review.
+- **Recovery:** `enterprise_verifier.py` (absent/complete/indeterminate from
+  injected readers), `enterprise_sweeper.py`, `finish_failure` quarantine,
+  `release_enterprise_marker`. Open: real SharePoint/mailbox/audit readers
+  and lease probe; `cloud_lock.py` does not call the new release path.
+- **Lifecycle:** `enterprise_lifecycle_adapters.py` and
+  `enterprise_run_coordinator.py` connect discovery, completion, monitoring
+  and audit sync to storage; end-to-end fictional simulation passes.
+  Open: storage lacks change timestamp, checkpoint/ledger API and job
+  listing (per-job reads will not scale to 500k); cost model not wired in.
+  Five lifecycle files were converted CRLF to LF.
+- **Azurite:** 20 integration tests passed against local Azurite 3.38 (run
+  via the VS Code extension; gated by `AZURITE_TABLE_TEST_PORT`). Blob
+  snapshots still faked. Emulator only; no Azure RBAC/throttling proof.
+- **Docs:** runbook and pilot proposal checked against Microsoft Learn on
+  23 Dec (Sites.Selected roles, Exchange RBAC for Applications, custom table
+  role needed to withhold delete, etc.). Still needs a disposable-tenant test;
+  licensing and prices unverified. 500k/72h is ~1.9 files/s average.
+- **Needs the user:** pilot approval, tenant/region, real prices, measured
+  batches, independent security review.
+
 ### Current POC and handover cautions
 
 - The user's screenshot showed audit 930 as Success after a retry; its

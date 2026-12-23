@@ -13,6 +13,7 @@ from azure.core.paging import ItemPaged
 from azure.data.tables import TableClient, TableEntity, UpdateMode
 
 from enterprise_admission import EnterpriseAdmission, EnterpriseAdmissionError
+from enterprise_workload_policy import AuthorizedWorkload, EnterpriseWorkloadPolicy, EnterpriseWorkloadPolicyError
 from cloud_lock import CloudRunLock
 from reset_poc import ResetError
 from test_enterprise_storage import FakeTable, FakeTableResponse, FakeTableTransport, RUN
@@ -47,6 +48,28 @@ class EnterpriseAdmissionTests(unittest.TestCase):
         self.coordination = Mock()
         self.admission = EnterpriseAdmission(self.table, self.coordination)
         self.partition = f"admission-{RUN}"
+
+    def test_admit_authorized_derives_worker_id_from_validated_claims_only(self):
+        policy = EnterpriseWorkloadPolicy(
+            tenant_id="3f2a9c1e-7b44-4d0a-9e15-6c8d2f1b0a73", principal_id="a1b2c3d4-1111-4222-8333-444455556666",
+            client_id="9e8d7c6b-5a49-4b38-8c27-1d0e9f8a7b65", audience="5c4b3a29-1807-4f6e-9d5c-4b3a29180716",
+            issuer="https://login.example.invalid/fictional/v2.0", role="Worker.Admit")
+        claims = {"tid": policy.tenant_id, "oid": policy.principal_id, "azp": policy.client_id,
+                  "aud": policy.audience, "iss": policy.issuer, "ver": "2.0", "idtyp": "app",
+                  "roles": ["Worker.Admit"]}
+        workload = policy.authorize_validated_claims(claims)
+        self.admission.open(RUN)
+        self.admission.admit_authorized(RUN, workload)
+        self.assertIn((self.partition, f"worker-{workload.worker_id}"), self.table.rows)
+        with self.assertRaises(EnterpriseAdmissionError):
+            self.admission.admit_authorized(RUN, workload)  # same identity conflicts; reconcile
+        for forged in (WORKER, {"worker_id": WORKER}, SimpleNamespace(worker_id=WORKER)):
+            with self.assertRaisesRegex(EnterpriseAdmissionError, "validated workload"):
+                self.admission.admit_authorized(RUN, forged)
+        with self.assertRaises(EnterpriseWorkloadPolicyError):
+            AuthorizedWorkload(object(), "t", "p", "c")
+        with self.assertRaises(EnterpriseWorkloadPolicyError):
+            policy.authorize_validated_claims({**claims, "roles": ["Other"]})
 
     def test_registration_is_persistent_and_drain_blocks_new_workers(self):
         self.admission.open(RUN)

@@ -9,6 +9,7 @@ from azure.data.tables import TableErrorCode, UpdateMode
 
 from enterprise_storage import EnterpriseStorageError, _table_continuation
 from reset_poc import ResetError
+from enterprise_workload_policy import AuthorizedWorkload
 
 
 class EnterpriseAdmissionError(Exception):
@@ -107,6 +108,16 @@ class EnterpriseAdmission:
             raise EnterpriseAdmissionError("Worker admission could not be verified; reconcile")
         _etag(actual)
         self._verify_coordinator(run_id, after_write=True)
+
+    def admit_authorized(self, run_id, workload):
+        """Admit a workload proven by validated claims; the worker ID is derived, not supplied.
+
+        The derived ID is stable, so a second admission of the same identity in a run
+        conflicts and needs reconciliation rather than silently re-admitting.
+        """
+        if not isinstance(workload, AuthorizedWorkload):
+            raise EnterpriseAdmissionError("A validated workload identity is required")
+        self.admit(run_id, workload.worker_id)
 
     def drain(self, run_id):
         _identity(run_id)

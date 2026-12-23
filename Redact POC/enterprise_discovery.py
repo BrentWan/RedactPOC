@@ -49,9 +49,19 @@ class InMemoryLedger:
 
     def __init__(self):
         self.entries = {}
+        self.pages = {}
 
-    def record(self, manifest_key, item_ids):
+    def record(self, manifest_key, item_ids, page=0):
         self.entries[manifest_key] = list(item_ids)
+        self.pages[manifest_key] = page
+
+    def item_pages(self):
+        """Map of item id -> index of the earliest page whose manifest recorded it."""
+        owners = {}
+        for key, ids in self.entries.items():
+            for item_id in ids:
+                owners[item_id] = min(owners.get(item_id, self.pages[key]), self.pages[key])
+        return owners
 
     def discovered_item_ids(self):
         return [i for ids in self.entries.values() for i in ids]
@@ -72,7 +82,8 @@ class DiscoveryPlanner:
 
     def _initial(self):
         return {"run_id": self.run_id, "next_token": None, "pages": 0,
-                "discovered": 0, "manifests": 0, "complete": False}
+                "discovered": 0, "manifests": 0, "complete": False,
+                "cross_page_duplicates": 0, "duplicate_sample": []}
 
     def run(self, max_pages=None):
         """Process up to max_pages pages; returns the saved checkpoint."""
@@ -80,19 +91,33 @@ class DiscoveryPlanner:
         if cp["run_id"] != self.run_id:
             raise DiscoveryError("checkpoint belongs to a different run")
         done = 0
+        owners = self.ledger.item_pages()  # ids already recorded, with their first page
         while not cp["complete"] and (max_pages is None or done < max_pages):
             items, next_token = self.source.list_page(cp["next_token"])
             ids = [str(i) for i in items]
-            unique = list(dict.fromkeys(ids))  # drop in-page duplicates, keep order
+            page_index = cp["pages"]
+            unique = []
+            duplicates = []
+            for item_id in dict.fromkeys(ids):  # drop in-page duplicates, keep order
+                owner = owners.get(item_id)
+                if owner is None or owner == page_index:  # same page: a replay, not a duplicate
+                    unique.append(item_id)
+                elif owner < page_index:
+                    duplicates.append(item_id)  # first page wins; never dispatched twice
+                else:
+                    raise DiscoveryError("ledger holds an item from a later page; reconcile")
             for start in range(0, len(unique), self.manifest_size):
                 chunk = unique[start:start + self.manifest_size]
                 key = manifest_id(self.run_id, chunk)
-                self.ledger.record(key, chunk)  # ledger first: never enqueue untracked work
+                self.ledger.record(key, chunk, page_index)  # ledger first: never enqueue untracked work
+                owners.update(dict.fromkeys(chunk, page_index))
                 self.queue.enqueue(key, {"run_id": self.run_id, "item_ids": chunk})
             cp = dict(cp)
             cp["pages"] += 1
             cp["discovered"] += len(unique)
             cp["manifests"] += -(-len(unique) // self.manifest_size)
+            cp["cross_page_duplicates"] = cp.get("cross_page_duplicates", 0) + len(duplicates)
+            cp["duplicate_sample"] = (cp.get("duplicate_sample", []) + duplicates)[:20]
             cp["next_token"] = next_token
             cp["complete"] = next_token is None
             self.checkpoints.save(cp)

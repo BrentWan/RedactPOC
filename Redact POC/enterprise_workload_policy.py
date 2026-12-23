@@ -12,6 +12,31 @@ class EnterpriseWorkloadPolicyError(Exception):
     pass
 
 
+_AUTHORIZED = object()
+_WORKER_NAMESPACE = uuid.UUID("6f1d3c52-8a0b-4e57-9d3a-2b7c41e8a9f0")
+
+
+class AuthorizedWorkload:
+    """Identity proven by validated claims; only the policy can create it."""
+
+    __slots__ = ("tenant_id", "principal_id", "client_id")
+
+    def __init__(self, token, tenant_id, principal_id, client_id):
+        if token is not _AUTHORIZED:
+            raise EnterpriseWorkloadPolicyError("A workload identity comes only from validated claims")
+        object.__setattr__(self, "tenant_id", tenant_id)
+        object.__setattr__(self, "principal_id", principal_id)
+        object.__setattr__(self, "client_id", client_id)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("AuthorizedWorkload is immutable")
+
+    @property
+    def worker_id(self):
+        """Stable admission identifier derived from the identity, never supplied by a caller."""
+        return uuid.uuid5(_WORKER_NAMESPACE, f"{self.tenant_id}/{self.client_id}/{self.principal_id}").hex
+
+
 def _guid(value):
     if not isinstance(value, str):
         raise EnterpriseWorkloadPolicyError("An explicit identity configuration is required")
@@ -61,3 +86,11 @@ class EnterpriseWorkloadPolicy:
                 or any(not isinstance(role, str) or not role for role in roles)
                 or self.role not in roles):
             raise EnterpriseWorkloadPolicyError("The workload claims are not permitted")
+
+    def authorize_validated_claims(self, claims):
+        """Return the workload identity for claims already verified by the token validator.
+
+        Identity comes only from these claims, never from headers or worker IDs.
+        """
+        self.check_authenticated_claims(claims)
+        return AuthorizedWorkload(_AUTHORIZED, claims["tid"], claims["oid"], claims["azp"])

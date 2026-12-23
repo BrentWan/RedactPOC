@@ -7,17 +7,51 @@ from azure.core.exceptions import AzureError
 
 from enterprise_storage import (RESOLVABLE_STATUSES, EnterpriseStorage, EnterpriseStorageError,
                                 ReconciliationEvidence)
+from enterprise_sweeper import sweep_stale_claims
+from enterprise_verifier import DestinationVerifier
 from enterprise_worker import (HELD_STATUSES, EnterpriseWorkerError, process_work_message,
                                quarantine_interrupted_claim, reconcile_job,
-                               settle_duplicate_delivery, verify_marker_release)
+                               release_enterprise_marker, settle_duplicate_delivery,
+                               verify_marker_release)
 from run_poc import snapshot
 from test_enterprise_storage import EMAIL, RUN, SOURCE, FakeContainer, FakeQueue, FakeTable
 from test_run_poc import FakeReader
 
 
+class PagedRows:
+    """Adds the SDK pager surface to FakeTable's plain iterator."""
+
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.continuation_token = None
+
+    def __iter__(self):
+        return iter(self.rows)
+
+    def by_page(self, continuation_token=None):
+        return _OnePage(self)
+
+
+class _OnePage:
+    def __init__(self, pager):
+        self._pager = pager
+        self.continuation_token = None
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._pager is None:
+            raise StopIteration
+        rows, self._pager = self._pager.rows, None
+        return rows
+
+
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
         self.table = FakeTable()
+        plain = self.table.query_entities
+        self.table.query_entities = lambda *args, **kwargs: PagedRows(plain(*args, **kwargs))
         self.store = EnterpriseStorage(self.table, FakeQueue(), FakeContainer())
         self.digest = self.store.write_snapshot(RUN, snapshot(FakeReader())[3])
         self.coordination = Mock()
@@ -327,6 +361,167 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaises(EnterpriseWorkerError):
             verify_marker_release(self.store, run_id=RUN, expected_job_count=1,
                                   coordination=self.coordination)
+
+    def reconciling(self):
+        self.interrupted()
+        self.store.quarantine_uncertain_claim(RUN, self.job_id)
+
+    def verifier(self, audit=None, outputs=None, effects=None):
+        listing = lambda items: {"complete": True, "items": items or []}
+        return DestinationVerifier(
+            self.store,
+            audit=SimpleNamespace(find_records=Mock(return_value=listing(audit))),
+            sharepoint=SimpleNamespace(find_outputs=Mock(return_value=listing(outputs))),
+            mailbox=SimpleNamespace(find_effects=Mock(return_value=listing(effects))))
+
+    def reconcile(self, verifier):
+        return reconcile_job(self.store, run_id=RUN, job_id=self.job_id,
+                             coordination=self.coordination, verifier=verifier)
+
+    def test_verifier_absent_releases_for_retry(self):
+        self.reconciling()
+        self.assertEqual(self.reconcile(self.verifier()), {"status": "pending"})
+
+    def test_verifier_complete_settles_with_audit_status(self):
+        self.reconciling()
+        verifier = self.verifier(audit=[{"status": "success", "final": True}],
+                                 outputs=[{"id": "f1", "complete": True}])
+        self.assertEqual(self.reconcile(verifier), {"status": "completed"})
+        self.assertEqual(self.row()["reconciled_by"], "enterprise_destination_verifier")
+
+    def test_verifier_looks_up_the_enterprise_reference_and_source(self):
+        self.reconciling()
+        verifier = self.verifier()
+        self.reconcile(verifier)
+        verifier._audit.find_records.assert_called_once_with(f"E{RUN}_{self.job_id}")
+        verifier._sharepoint.find_outputs.assert_called_once_with(f"E{RUN}_{self.job_id}", SOURCE)
+
+    def test_verifier_indeterminate_cases_stay_blocked(self):
+        self.reconciling()
+        final = {"status": "success", "final": True}
+        done = {"id": "f1", "complete": True}
+        cases = {
+            "partial output": self.verifier(outputs=[{"id": "f1", "complete": False}]),
+            "output without audit": self.verifier(outputs=[done]),
+            "audit not final": self.verifier(audit=[{"status": "success", "final": False}], outputs=[done]),
+            "success without output": self.verifier(audit=[final]),
+            "two audit records": self.verifier(audit=[final, final], outputs=[done]),
+            "unknown status": self.verifier(audit=[{"status": "bogus", "final": True}], outputs=[done]),
+        }
+        truncated = self.verifier()
+        truncated._sharepoint.find_outputs.return_value = {"complete": False, "items": []}
+        cases["truncated listing"] = truncated
+        failing = self.verifier()
+        failing._audit.find_records.side_effect = AzureError("graph unavailable")
+        cases["reader error"] = failing
+        for name, verifier in cases.items():
+            with self.subTest(name), self.assertRaises(EnterpriseWorkerError):
+                self.reconcile(verifier)
+            self.assertEqual(self.row()["state"], "reconciliation")
+
+    def test_email_success_requires_mailbox_effect(self):
+        email_id = self.store.create_job(RUN, "email", "message", EMAIL, self.digest)
+        claim = self.store.claim(RUN, email_id)
+        self.store.begin_write_intent(claim)
+        self.store.quarantine_uncertain_claim(RUN, email_id)
+        final, done = {"status": "success", "final": True}, {"id": "x", "complete": True}
+        with self.assertRaises(EnterpriseWorkerError):
+            reconcile_job(self.store, run_id=RUN, job_id=email_id, coordination=self.coordination,
+                          verifier=self.verifier(audit=[final], outputs=[done]))
+        result = reconcile_job(self.store, run_id=RUN, job_id=email_id, coordination=self.coordination,
+                               verifier=self.verifier(audit=[final], outputs=[done], effects=[done]))
+        self.assertEqual(result, {"status": "completed"})
+
+    def test_verifier_does_not_conclude_for_a_job_outside_reconciliation(self):
+        evidence = self.verifier()(RUN, self.job_id)
+        self.assertEqual(evidence.destination, "indeterminate")
+
+    def test_sweeper_quarantines_only_suspect_claims_and_never_releases(self):
+        second = self.store.create_job(RUN, "document", "43", {**SOURCE, "list_item_id": 43}, self.digest)
+        third = self.store.create_job(RUN, "document", "44", {**SOURCE, "list_item_id": 44}, self.digest)
+        for job in (self.job_id, second, third):
+            self.store.claim(RUN, job)
+        verdicts = {self.job_id: "expired", second: "live", third: "unknown"}
+        result = sweep_stale_claims(self.store, run_id=RUN, coordination=self.coordination,
+                                    lease_probe=lambda run, job, observed: verdicts[job])
+        self.assertEqual(result["quarantined"], [self.job_id])
+        self.assertEqual(sorted(result["skipped"]), sorted([second, third]))
+        self.assertTrue(result["complete"])
+        self.assertEqual(self.row()["state"], "reconciliation")
+        self.assertEqual(self.row(second)["state"], "claimed")
+        self.assertIsNone(self.store.claim(RUN, self.job_id))
+
+    def test_sweeper_marks_in_flight_intent_as_uncertain_write(self):
+        self.interrupted()
+        sweep_stale_claims(self.store, run_id=RUN, coordination=self.coordination,
+                           lease_probe=lambda *args: "interrupted")
+        self.assertEqual(self.store.observe_job(RUN, self.job_id)["reconciliation"],
+                         {"prior_state": "claimed", "reason": "uncertain_write"})
+
+    def test_sweeper_probe_errors_and_lost_coordination_change_nothing(self):
+        self.store.claim(RUN, self.job_id)
+
+        def failing(*args):
+            raise AzureError("probe down")
+
+        result = sweep_stale_claims(self.store, run_id=RUN, coordination=self.coordination,
+                                    lease_probe=failing)
+        self.assertEqual((result["failed"], result["quarantined"]), ([self.job_id], []))
+        self.coordination.verify_enterprise_worker.side_effect = EnterpriseWorkerError("lost")
+        with self.assertRaises(EnterpriseWorkerError):
+            sweep_stale_claims(self.store, run_id=RUN, coordination=self.coordination,
+                               lease_probe=lambda *args: "expired")
+        self.assertEqual(self.row()["state"], "claimed")
+
+    def test_sweep_then_verify_round_trip_is_the_only_way_back(self):
+        self.interrupted()
+        sweep_stale_claims(self.store, run_id=RUN, coordination=self.coordination,
+                           lease_probe=lambda *args: "expired")
+        self.assertIsNone(self.store.claim(RUN, self.job_id))
+        self.assertEqual(self.reconcile(self.verifier()), {"status": "pending"})
+        self.assertIsNotNone(self.store.claim(RUN, self.job_id))
+
+    def test_failed_finish_write_after_processor_is_quarantined(self):
+        self.document.return_value = {"status": "success", "run_reference": f"E{RUN}_{self.job_id}"}
+        self.store.finish = Mock(side_effect=AzureError("finish lost"))
+        with self.assertRaises(AzureError):
+            self.run_message()
+        self.assertEqual(self.store.observe_job(RUN, self.job_id)["reconciliation"],
+                         {"prior_state": "claimed", "reason": "finish_failure"})
+        self.assertEqual(self.row()["intent"], "in_flight")
+        self.assertIsNone(self.store.claim(RUN, self.job_id))
+
+    def test_failed_finish_and_failed_quarantine_both_surface(self):
+        self.document.return_value = {"status": "success", "run_reference": f"E{RUN}_{self.job_id}"}
+        self.store.finish = Mock(side_effect=AzureError("finish lost"))
+        self.store.quarantine_failed_claim = Mock(side_effect=AzureError("quarantine lost"))
+        with self.assertRaises(ExceptionGroup):
+            self.run_message()
+
+    def test_marker_clears_only_after_verified_reconciliation(self):
+        clear = Mock()
+        self.reconciling()
+        with self.assertRaises(EnterpriseStorageError):
+            release_enterprise_marker(self.store, run_id=RUN, expected_job_count=1,
+                                      coordination=self.coordination, clear_marker=clear)
+        self.reconcile(self.verifier(audit=[{"status": "success", "final": True}],
+                                     outputs=[{"id": "f", "complete": True}]))
+        with self.assertRaises(EnterpriseStorageError):
+            release_enterprise_marker(self.store, run_id=RUN, expected_job_count=2,
+                                      coordination=self.coordination, clear_marker=clear)
+        clear.assert_not_called()
+        self.assertEqual(release_enterprise_marker(
+            self.store, run_id=RUN, expected_job_count=1, coordination=self.coordination,
+            clear_marker=clear), {"status": "marker_cleared", "verified_jobs": 1})
+        clear.assert_called_once_with(RUN)
+
+    def test_marker_stays_set_when_coordination_is_lost(self):
+        clear = Mock()
+        self.coordination.verify_enterprise_worker.side_effect = EnterpriseWorkerError("lost")
+        with self.assertRaises(EnterpriseWorkerError):
+            release_enterprise_marker(self.store, run_id=RUN, expected_job_count=1,
+                                      coordination=self.coordination, clear_marker=clear)
+        clear.assert_not_called()
 
     def test_invalid_intent_fields_are_rejected(self):
         key = (f"{RUN}-{self.job_id[:2]}", self.job_id)

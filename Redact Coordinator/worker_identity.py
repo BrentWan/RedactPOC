@@ -11,7 +11,7 @@ import binascii
 import json
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 MAX_TOKEN_BYTES = 16 * 1024
 MAX_CLOCK_SKEW_SECONDS = 120
@@ -30,6 +30,8 @@ class AuthenticatedWorker:
     object_id: str
     tenant_id: str
     expires_at: int
+    token_id: str = None
+    claims: dict = field(default=None, compare=False, repr=False)  # claims of a verified token only
 
 
 def _guid(value, label):
@@ -190,7 +192,11 @@ def validate_worker_token(token, policy, key_set, now):
         roles = claims.get("roles")
         if not isinstance(roles, list) or policy.required_role not in roles:
             raise WorkerAuthenticationError("Worker is not permitted")
-    return AuthenticatedWorker(application_id, object_id, policy.tenant_id, int(expires))
+    token_id = claims.get("jti")
+    if token_id is not None and (not isinstance(token_id, str) or not _KID.match(token_id)):
+        raise WorkerAuthenticationError("Invalid token")
+    return AuthenticatedWorker(application_id, object_id, policy.tenant_id, int(expires), token_id,
+                               dict(claims))
 
 
 class RsaJwkVerifier:

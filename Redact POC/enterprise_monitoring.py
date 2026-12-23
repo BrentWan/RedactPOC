@@ -5,6 +5,7 @@ Times are epoch seconds passed in explicitly so behavior is deterministic.
 from dataclasses import dataclass
 
 TERMINAL = frozenset({"succeeded", "failed", "uncertain", "skipped"})
+BLOCKED = frozenset({"reconciliation"})  # always reported stuck, regardless of age
 
 
 def status_summary(items, now, stuck_after_seconds, total_expected=None, window_seconds=3600):
@@ -12,12 +13,16 @@ def status_summary(items, now, stuck_after_seconds, total_expected=None, window_
     items = list(items)
     counts = {}
     stuck = []
+    blocked = []
     recent_terminal = 0
     for it in items:
         state = it["state"]
         counts[state] = counts.get(state, 0) + 1
         age = now - it["updated_at"]
-        if state not in TERMINAL and age > stuck_after_seconds:
+        if state in BLOCKED:
+            blocked.append(it["item_id"])
+            stuck.append(it["item_id"])
+        elif state not in TERMINAL and age > stuck_after_seconds:
             stuck.append(it["item_id"])
         if state in TERMINAL and age <= window_seconds:
             recent_terminal += 1
@@ -27,9 +32,11 @@ def status_summary(items, now, stuck_after_seconds, total_expected=None, window_
     remaining = max(total - terminal, 0)
     eta_hours = (remaining / rate_per_hour) if rate_per_hour > 0 and remaining else (
         0.0 if remaining == 0 else None)  # None: no recent throughput, ETA unknown
+    if blocked:
+        eta_hours = None  # an ETA would hide work that cannot finish unaided
     return {
         "total": total, "terminal": terminal, "remaining": remaining,
-        "state_counts": counts, "stuck": sorted(stuck),
+        "state_counts": counts, "stuck": sorted(stuck), "blocked": sorted(blocked),
         "recent_rate_per_hour": rate_per_hour, "eta_hours": eta_hours,
         "unproven": "ETA extrapolates the recent window only",
     }

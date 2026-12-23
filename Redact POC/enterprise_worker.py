@@ -235,7 +235,19 @@ def process_work_message(storage, content, *, coordination, process_document, pr
         raise
     outcome = "completed" if status == "success" else "held"
     coordination.verify_enterprise_worker(run_id)
-    storage.finish(claim, outcome, processing_status=status)
+    try:
+        storage.finish(claim, outcome, processing_status=status)
+    except Exception as finish_error:
+        # The destination write may have landed; never leave the claim looking retryable.
+        try:
+            _quarantine_after_failure(storage, claim, coordination, finish_error,
+                                      reason="finish_failure", label="Finish write")
+        except ExceptionGroup:
+            # A fenced-out holder cannot quarantine; the record is already not retryable.
+            if isinstance(finish_error, EnterpriseStorageError):
+                raise finish_error from None
+            raise
+        raise
     return {"status": outcome, "processing_status": status, "run_reference": reference}
 
 
@@ -280,7 +292,8 @@ def reconcile_job(storage, *, run_id, job_id, coordination, verifier):
     except Exception as error:
         raise EnterpriseWorkerError("Destination verification failed; job stays blocked") from error
     if (not isinstance(evidence, ReconciliationEvidence)
-            or (evidence.run_id, evidence.job_id) != (run_id, job_id)):
+            or (evidence.run_id, evidence.job_id) != (run_id, job_id)
+            or evidence.destination not in ("absent", "complete")):
         raise EnterpriseWorkerError("Destination verification was not conclusive; job stays blocked")
     coordination.verify_enterprise_worker(run_id)
     return {"status": storage.resolve_reconciliation(evidence)}
@@ -291,6 +304,18 @@ def verify_marker_release(storage, *, run_id, expected_job_count, coordination):
     _validate_worker_run(run_id)
     coordination.verify_enterprise_worker(run_id)
     return storage.verify_run_reconciled(run_id, expected_job_count=expected_job_count)
+
+
+def release_enterprise_marker(storage, *, run_id, expected_job_count, coordination, clear_marker):
+    """The only sanctioned marker-clearing path: clear_marker runs after verified reconciliation.
+
+    Verification is repeated immediately before clearing; any failure leaves the marker set."""
+    verified = verify_marker_release(storage, run_id=run_id, expected_job_count=expected_job_count,
+                                     coordination=coordination)
+    verify_marker_release(storage, run_id=run_id, expected_job_count=expected_job_count,
+                          coordination=coordination)
+    clear_marker(run_id)
+    return {"status": "marker_cleared", **verified}
 
 
 def _renew_until_stopped(receipt, stopped, visibility_timeout, renewal_interval):

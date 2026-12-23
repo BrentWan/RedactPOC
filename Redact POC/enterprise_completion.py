@@ -7,6 +7,7 @@ Absence of records is never treated as proof of completion.
 from dataclasses import dataclass, field
 
 TERMINAL_STATES = frozenset({"succeeded", "failed", "uncertain", "skipped"})
+BLOCKED_STATES = frozenset({"reconciliation"})  # unresolved write/claim; never complete
 
 
 @dataclass
@@ -15,6 +16,7 @@ class CompletionReport:
     terminal: int = 0
     missing: list = field(default_factory=list)      # discovered, no outcome
     stuck: list = field(default_factory=list)        # non-terminal outcome
+    blocked: list = field(default_factory=list)      # any reconciliation outcome
     duplicates: list = field(default_factory=list)   # >1 terminal outcome
     conflicting: list = field(default_factory=list)  # duplicates with differing states
     unexpected: list = field(default_factory=list)   # outcome for undiscovered item
@@ -23,12 +25,12 @@ class CompletionReport:
     @property
     def verified_complete(self):
         return (self.discovered > 0 and not self.missing and not self.stuck
-                and not self.conflicting and not self.unexpected)
+                and not self.blocked and not self.conflicting and not self.unexpected)
 
     def to_dict(self):
         return {
             "discovered": self.discovered, "terminal": self.terminal,
-            "missing": self.missing, "stuck": self.stuck,
+            "missing": self.missing, "stuck": self.stuck, "blocked": self.blocked,
             "duplicates": self.duplicates, "conflicting": self.conflicting,
             "unexpected": self.unexpected, "state_counts": self.state_counts,
             "verified_complete": self.verified_complete,
@@ -49,6 +51,8 @@ def verify_completion(discovered_ids, outcomes):
         if not states:
             report.missing.append(item_id)
             continue
+        if any(s in BLOCKED_STATES for s in states):
+            report.blocked.append(item_id)
         terminal = [s for s in states if s in TERMINAL_STATES]
         if len(terminal) > 1:
             report.duplicates.append(item_id)
