@@ -6,7 +6,8 @@ from math import isfinite
 from threading import Event, Lock
 from time import monotonic
 
-from enterprise_storage import EnterpriseStorageError, _run_id, decode_work_message
+from enterprise_storage import (EnterpriseStorageError, ReconciliationEvidence, _run_id,
+                                decode_work_message)
 from run_poc import restore_snapshot
 
 
@@ -213,6 +214,12 @@ def process_work_message(storage, content, *, coordination, process_document, pr
     processor = process_document if claim.kind == "document" else process_email
     coordination.verify_enterprise_worker(run_id)
     try:
+        storage.begin_write_intent(claim)
+    except Exception as intent_error:
+        _quarantine_after_failure(storage, claim, coordination, intent_error,
+                                  reason="intent_failure", label="Write intent")
+        raise
+    try:
         result = processor(claim, rules, lists)
         if not isinstance(result, dict):
             raise EnterpriseWorkerError("Invalid processing result; reconcile")
@@ -230,6 +237,60 @@ def process_work_message(storage, content, *, coordination, process_document, pr
     coordination.verify_enterprise_worker(run_id)
     storage.finish(claim, outcome, processing_status=status)
     return {"status": outcome, "processing_status": status, "run_reference": reference}
+
+
+def settle_duplicate_delivery(storage, queue, message, *, run_id, coordination):
+    """Delete a redelivered message only when its job is verifiably settled.
+
+    A claimed, pending or reconciling job is retained: another delivery or a live
+    holder is never proven stopped here."""
+    _validate_worker_run(run_id)
+    message_id, pop_receipt, content = _received_message_parts(message)
+    job_id = _job_id_for_run(content, run_id)
+    coordination.verify_enterprise_worker(run_id)
+    try:
+        settled = storage.verify_settled(run_id, job_id)
+    except EnterpriseStorageError:
+        return {"status": "retained"}
+    coordination.verify_enterprise_worker(run_id)
+    queue.delete_message(message_id, pop_receipt)
+    return {"status": "duplicate_acknowledged", **settled}
+
+
+def quarantine_interrupted_claim(storage, *, run_id, job_id, coordination, reason="interrupted_claim"):
+    """Fence an unproven claim into reconciliation; this is not a retry or a stopped-worker finding."""
+    _validate_worker_run(run_id)
+    coordination.verify_enterprise_worker(run_id)
+    storage.quarantine_uncertain_claim(run_id, job_id, reason=reason)
+    return {"status": "reconciliation"}
+
+
+def reconcile_job(storage, *, run_id, job_id, coordination, verifier):
+    """Resolve a quarantined job only from evidence returned by an independent destination check.
+
+    The verifier receives the observed job and must return ReconciliationEvidence; any
+    failure, mismatch or inconclusive answer leaves the job blocked."""
+    _validate_worker_run(run_id)
+    coordination.verify_enterprise_worker(run_id)
+    observed = storage.observe_job(run_id, job_id)
+    if observed["state"] != "reconciliation":
+        raise EnterpriseWorkerError("Only a job in reconciliation can be reconciled")
+    try:
+        evidence = verifier(run_id, job_id, observed)
+    except Exception as error:
+        raise EnterpriseWorkerError("Destination verification failed; job stays blocked") from error
+    if (not isinstance(evidence, ReconciliationEvidence)
+            or (evidence.run_id, evidence.job_id) != (run_id, job_id)):
+        raise EnterpriseWorkerError("Destination verification was not conclusive; job stays blocked")
+    coordination.verify_enterprise_worker(run_id)
+    return {"status": storage.resolve_reconciliation(evidence)}
+
+
+def verify_marker_release(storage, *, run_id, expected_job_count, coordination):
+    """Raise unless every expected job is settled; callers must not clear the marker otherwise."""
+    _validate_worker_run(run_id)
+    coordination.verify_enterprise_worker(run_id)
+    return storage.verify_run_reconciled(run_id, expected_job_count=expected_job_count)
 
 
 def _renew_until_stopped(receipt, stopped, visibility_timeout, renewal_interval):

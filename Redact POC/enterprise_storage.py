@@ -27,6 +27,31 @@ class EnterpriseClaim:
     kind: str
     source: dict
     snapshot_digest: str
+    fence: int = 0
+
+
+RECONCILIATION_REASONS = ("metadata_conflict", "processor_failure", "snapshot_failure",
+                          "intent_failure", "interrupted_claim", "uncertain_write")
+QUARANTINE_REASONS = ("processor_failure", "snapshot_failure", "intent_failure")
+RESOLVABLE_STATUSES = {
+    "success", "stopped", "existing", "uncertain", "to_be_checked",
+    "awaiting_cost_reconciliation", "awaiting_email_review",
+    "awaiting_mailbox_update", "awaiting_final_verification",
+    "awaiting_label_policy", "awaiting_label_review", "awaiting_label_assignment",
+}
+INTENT_STATES = ("", "in_flight", "committed")
+
+
+@dataclass(frozen=True)
+class ReconciliationEvidence:
+    """Verified destination state, produced only by an independent read of SharePoint/mailbox/audit."""
+    run_id: str
+    job_id: str
+    intent_id: str
+    fence: int
+    destination: str  # "absent" proves no write landed; "complete" proves the write finished
+    processing_status: str | None
+    verified_by: str
 
 
 def _run_id(value):
@@ -385,12 +410,128 @@ class EnterpriseStorage:
             raise EnterpriseStorageError("Source identity does not match the job; reconcile")
         token = uuid.uuid4().hex
         updated = dict(entity)
-        updated.update(state="claimed", claim_token=token)
+        fence = self._fence(entity) + 1
+        updated.update(state="claimed", claim_token=token, fence=fence, intent="", intent_id="")
         try:
             self._replace(entity, updated)
         except ResourceModifiedError:
             return None
-        return EnterpriseClaim(run_id, job_id, token, entity["kind"], source, entity["snapshot_digest"])
+        return EnterpriseClaim(run_id, job_id, token, entity["kind"], source, entity["snapshot_digest"],
+                               fence)
+
+    def begin_write_intent(self, claim):
+        """Durably record, before any external write, that this fenced claim may have written."""
+        partition, row = _job_keys(claim.run_id, claim.job_id)
+        entity = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(entity, claim.run_id, claim.job_id)
+        if (entity["state"] != "claimed" or entity["claim_token"] != claim.token
+                or self._fence(entity) != claim.fence or entity.get("intent", "") != ""):
+            raise EnterpriseStorageError("The claim is no longer valid; reconcile")
+        intent_id = uuid.uuid4().hex
+        updated = dict(entity)
+        updated.update(intent="in_flight", intent_id=intent_id)
+        try:
+            self._replace(entity, updated)
+        except ResourceModifiedError as error:
+            raise EnterpriseStorageError("The job changed before write intent; reconcile") from error
+        return intent_id
+
+    def quarantine_uncertain_claim(self, run_id, job_id, *, reason="interrupted_claim"):
+        """Fence out a claim whose holder is unproven; it blocks retry but never releases the job."""
+        if reason not in ("interrupted_claim", "uncertain_write"):
+            raise EnterpriseStorageError("The quarantine reason is invalid")
+        partition, row = _job_keys(run_id, job_id)
+        entity = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(entity, run_id, job_id)
+        if entity["state"] != "claimed":
+            raise EnterpriseStorageError("Only a claimed job can be quarantined; reconcile")
+        updated = dict(entity)
+        updated.update(state="reconciliation", claim_token="", prior_state="claimed",
+                       reconciliation_reason=reason, fence=self._fence(entity) + 1)
+        try:
+            self._replace(entity, updated)
+        except ResourceModifiedError as error:
+            raise EnterpriseStorageError("The job changed before quarantine; reconcile") from error
+        actual = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(actual, run_id, job_id)
+        if actual["state"] != "reconciliation" or actual.get("reconciliation_reason") != reason:
+            raise EnterpriseStorageError("The quarantine could not be verified; reconcile")
+
+    def resolve_reconciliation(self, evidence):
+        """Apply verified destination evidence; any mismatch leaves the job blocked."""
+        if not isinstance(evidence, ReconciliationEvidence):
+            raise EnterpriseStorageError("Verified reconciliation evidence is required")
+        partition, row = _job_keys(evidence.run_id, evidence.job_id)
+        entity = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(entity, evidence.run_id, evidence.job_id)
+        reason = entity.get("reconciliation_reason")
+        if (entity["state"] != "reconciliation" or reason == "metadata_conflict"
+                or reason not in RECONCILIATION_REASONS):
+            raise EnterpriseStorageError("The job cannot be resolved by destination evidence")
+        if (evidence.fence != self._fence(entity) or evidence.intent_id != entity.get("intent_id", "")
+                or not isinstance(evidence.verified_by, str) or not evidence.verified_by.strip()):
+            raise EnterpriseStorageError("The evidence does not match the job; reconcile")
+        updated = dict(entity)
+        if evidence.destination == "absent":
+            if evidence.processing_status is not None:
+                raise EnterpriseStorageError("Absent destination evidence cannot carry a result")
+            updated.update(state="pending", claim_token="", intent="", intent_id="",
+                           fence=self._fence(entity) + 1, reconciled_by=evidence.verified_by)
+            updated.pop("prior_state", None)
+            updated.pop("reconciliation_reason", None)
+            expected = "pending"
+        elif evidence.destination == "complete":
+            status = evidence.processing_status
+            if (not isinstance(status, str) or re.fullmatch(r"[a-z][a-z_]{0,79}", status) is None
+                    or status not in RESOLVABLE_STATUSES):
+                raise EnterpriseStorageError("The evidence processing status is invalid")
+            expected = "completed" if status == "success" else "held"
+            updated.update(state=expected, claim_token="", intent="committed", processing_status=status,
+                           fence=self._fence(entity) + 1, reconciled_by=evidence.verified_by)
+        else:
+            raise EnterpriseStorageError("The destination evidence is not conclusive; stay blocked")
+        try:
+            self._replace(entity, updated)
+        except ResourceModifiedError as error:
+            raise EnterpriseStorageError("The job changed during reconciliation; reconcile") from error
+        actual = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(actual, evidence.run_id, evidence.job_id)
+        if actual["state"] != expected:
+            raise EnterpriseStorageError("The reconciliation could not be verified; reconcile")
+        return expected
+
+    def verify_run_reconciled(self, run_id, *, expected_job_count):
+        """Necessary, not sufficient, evidence for releasing an Enterprise marker; raises if unverified."""
+        _run_id(run_id)
+        if isinstance(expected_job_count, bool) or not isinstance(expected_job_count, int) \
+                or expected_job_count < 1:
+            raise EnterpriseStorageError("A positive expected job count is required")
+        total = 0
+        for shard in range(256):
+            partition = f"{run_id}-{shard:02x}"
+            seen = set()
+            for entity in self.table.query_entities(
+                    "PartitionKey eq @partition", parameters={"partition": partition}):
+                if entity.get("PartitionKey") != partition:
+                    raise EnterpriseStorageError("The inventory returned an unexpected partition; reconcile")
+                job_id = entity.get("RowKey")
+                self._validate_entity(entity, run_id, job_id)
+                if job_id in seen:
+                    raise EnterpriseStorageError("Duplicate job in inventory; reconcile")
+                seen.add(job_id)
+                total += 1
+                if entity["state"] not in ("completed", "held"):
+                    raise EnterpriseStorageError(
+                        f"A {entity['state']} job blocks marker release; reconcile")
+                if (entity.get("intent", "") == "in_flight" or self._terminal_status(entity) is None):
+                    raise EnterpriseStorageError("A terminal job lacks a verified commit; reconcile")
+        if total != expected_job_count:
+            raise EnterpriseStorageError("The job inventory does not match the expected count; reconcile")
+        return {"verified_jobs": total}
+
+    @staticmethod
+    def _fence(entity):
+        return entity.get("fence", 0)
 
     def finish(self, claim, outcome, *, processing_status=None):
         if outcome not in ("completed", "held"):
@@ -403,10 +544,13 @@ class EnterpriseStorage:
         partition, row = _job_keys(claim.run_id, claim.job_id)
         entity = self.table.get_entity(partition_key=partition, row_key=row)
         self._validate_entity(entity, claim.run_id, claim.job_id)
-        if entity["state"] != "claimed" or entity["claim_token"] != claim.token:
+        if (entity["state"] != "claimed" or entity["claim_token"] != claim.token
+                or self._fence(entity) != claim.fence):
             raise EnterpriseStorageError("The claim is no longer valid; reconcile")
         updated = dict(entity)
         updated.update(state=outcome, claim_token="")
+        if entity.get("intent", "") == "in_flight":
+            updated["intent"] = "committed"
         if processing_status is not None:
             updated["processing_status"] = processing_status
         try:
@@ -415,16 +559,17 @@ class EnterpriseStorage:
             raise EnterpriseStorageError("The job changed before completion; reconcile") from error
 
     def quarantine_failed_claim(self, claim, *, reason="processor_failure"):
-        if reason not in ("processor_failure", "snapshot_failure"):
+        if reason not in QUARANTINE_REASONS:
             raise EnterpriseStorageError("The quarantine reason is invalid")
         partition, row = _job_keys(claim.run_id, claim.job_id)
         entity = self.table.get_entity(partition_key=partition, row_key=row)
         self._validate_entity(entity, claim.run_id, claim.job_id)
-        if entity["state"] != "claimed" or entity["claim_token"] != claim.token:
+        if (entity["state"] != "claimed" or entity["claim_token"] != claim.token
+                or self._fence(entity) != claim.fence):
             raise EnterpriseStorageError("The claim is no longer valid; reconcile")
         updated = dict(entity)
         updated.update(state="reconciliation", claim_token="", prior_state="claimed",
-                       reconciliation_reason=reason)
+                       reconciliation_reason=reason, fence=self._fence(entity) + 1)
         try:
             self._replace(entity, updated)
         except ResourceModifiedError as error:
@@ -456,12 +601,23 @@ class EnterpriseStorage:
             prior = entity.get("prior_state")
             reason = entity.get("reconciliation_reason")
             if (prior not in (None, "pending", "claimed", "completed", "held")
-                    or reason not in (None, "metadata_conflict", "processor_failure", "snapshot_failure")
-                    or (reason in ("processor_failure", "snapshot_failure")
+                    or reason not in (None, *RECONCILIATION_REASONS)
+                    or (reason in ("processor_failure", "snapshot_failure", "intent_failure",
+                                   "interrupted_claim", "uncertain_write")
                         and prior not in (None, "claimed"))):
                 raise EnterpriseStorageError("The reconciliation details are invalid; reconcile")
             result["reconciliation"] = {"prior_state": prior, "reason": reason}
         return result
+
+    def verify_settled(self, run_id, job_id):
+        """Return a terminal result only when it is committed; otherwise raise (never an ack proof for others)."""
+        partition, row = _job_keys(run_id, job_id)
+        entity = self.table.get_entity(partition_key=partition, row_key=row)
+        self._validate_entity(entity, run_id, job_id)
+        status = self._terminal_status(entity) if entity["state"] in ("completed", "held") else None
+        if status is None or entity.get("intent", "") == "in_flight":
+            raise EnterpriseStorageError("The job is not settled; reconcile")
+        return {"state": entity["state"], "processing_status": status}
 
     def observe_run_inventory(self, run_id):
         """Count observed job states without authorizing completion or recovery."""
@@ -513,6 +669,13 @@ class EnterpriseStorage:
                 or (entity["state"] != "claimed" and token != "")):
             raise EnterpriseStorageError("The job claim is invalid; reconcile")
         _digest(entity.get("snapshot_digest"))
+        fence = entity.get("fence", 0)
+        if (isinstance(fence, bool) or not isinstance(fence, int) or fence < 0
+                or entity.get("intent", "") not in INTENT_STATES
+                or not isinstance(entity.get("intent_id", ""), str)
+                or (entity.get("intent", "") != "") != (entity.get("intent_id", "") != "")
+                or (entity["state"] == "pending" and entity.get("intent", "") != "")):
+            raise EnterpriseStorageError("The job write intent is invalid; reconcile")
         metadata = getattr(entity, "metadata", None)
         if not isinstance(metadata, dict) or not isinstance(metadata.get("etag"), str) or not metadata["etag"]:
             raise EnterpriseStorageError("The job record has no version; reconcile")

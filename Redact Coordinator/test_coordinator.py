@@ -41,7 +41,8 @@ class CoordinatorTests(unittest.TestCase):
             target = Path(directory) / "coordinator"
             build(target)
             self.assertEqual({path.name for path in target.iterdir()},
-                             {"function_app.py", "coordinator_storage.py", "host.json", "requirements.txt"})
+                             {"function_app.py", "coordinator_storage.py", "worker_identity.py", "host.json",
+                              "requirements.txt"})
             subprocess.run([sys.executable, "-B", "-c",
                             "import coordinator_storage; from function_app import app; "
                             "assert len(app.get_functions()) == 1"],
@@ -49,7 +50,8 @@ class CoordinatorTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 build(target)
             self.assertEqual({path.name for path in target.iterdir()},
-                             {"function_app.py", "coordinator_storage.py", "host.json", "requirements.txt"})
+                             {"function_app.py", "coordinator_storage.py", "worker_identity.py", "host.json",
+                              "requirements.txt"})
 
     def test_auth_preview_requires_matching_application_and_principal(self):
         result = preview_auth_settings(cloud="global", tenant_id=TENANT, coordinator_app_id=COORDINATOR,

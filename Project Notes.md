@@ -58,6 +58,34 @@ fence. The latest Enterprise/existing-mode selection passed 311 offline tests,
 with 54 worker tests and 21 coordinator tests in separate runs. Tests and
 temporary session dependencies do not prove Azure behavior.
 
+### Enterprise progress - 23 Dec 2026 (local only, uncommitted)
+
+Four parallel local workstreams, fictional data only; nothing deployed,
+provisioned or connected to Azure. `Redact POC` suite: 1,012 tests OK
+(7 skipped). `enterprise_deploy`: 8 OK. Coordinator: `test_coordinator.py`
+needs `azure-functions`, which is not installed here, so it was not run in
+full; the worker-identity tests passed in the worker's own run.
+
+- **Coordinator auth:** `Redact Coordinator\worker_identity.py` validates
+  signed Entra-style tokens (RS256 via injected key set, issuer, audience,
+  tenant, expiry, application token only, appid+oid allowlist). Admission
+  stays disabled: 503 unless `ADMISSION_AUTHENTICATION` is set, 401 on bad
+  tokens, still 503 when valid. Open: JWKS retrieval/caching, settings loader,
+  mapping identity into admission, replay protection, independent validation.
+- **Worker recovery:** fence numbers on claim, durable write intent before
+  external writes, `reconciliation` state that blocks retry/ack until
+  `ReconciliationEvidence` is supplied, `verify_marker_release`. Open: real
+  destination verifier, stale-claim sweeper, wiring into marker clearing,
+  Azurite/Azure validation.
+- **Run lifecycle:** new `enterprise_discovery`, `enterprise_completion`,
+  `enterprise_monitoring`, `enterprise_cost_model` (no built-in prices;
+  UNPROVEN ranges). Not wired to storage, worker or audit index.
+- **Client portability:** `Redact POC\enterprise_deploy\` has a config
+  template and fail-closed validator, an unvalidated setup runbook and an
+  unapproved isolated pilot proposal. Roles/licensing are unverified.
+- Python 3.12 is not installed; tests ran on 3.15 with temporary Azure
+  packages in the session folder.
+
 ### Current POC and handover cautions
 
 - The user's screenshot showed audit 930 as Success after a retry; its
